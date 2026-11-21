@@ -189,9 +189,14 @@ if [[ "${limits_expected}" -eq 1 ]]; then
 fi
 
 remote_log="${tmpdir}/remote.log"
-bazel_build "${remote_log}" //:second //:third
+remote_grpc_log="${tmpdir}/remote.grpc.log"
+bazel_build "${remote_log}" --remote_cache_compression "--remote_grpc_log=${remote_grpc_log}" //:second //:third
 expect_in_file '3 remote' "${remote_log}"
 grep 'processes:' "${remote_log}"
+if ! grep -aqE 'uploads/[^/]+/compressed-blobs/zstd/' "${remote_grpc_log}"; then
+    echo "expected a compressed ByteStream write in Bazel's gRPC log" >&2
+    exit 1
+fi
 
 # The third genrule writes through /tmp and prints its working directory.
 expect_in_file '^hello from first$' "${work_dir}/bazel-bin/second.txt"
@@ -203,7 +208,8 @@ expect_in_file '^/work$' "${work_dir}/bazel-bin/third.txt"
 # filled.
 (cd "${work_dir}" && "${bazel_bin}" --output_user_root="${output_user_root}" clean >/dev/null 2>&1)
 cached_log="${tmpdir}/cached.log"
-bazel_build "${cached_log}" //:second //:third
+cached_grpc_log="${tmpdir}/cached.grpc.log"
+bazel_build "${cached_log}" --remote_cache_compression "--remote_grpc_log=${cached_grpc_log}" //:second //:third
 expect_in_file 'remote cache hit' "${cached_log}"
 grep 'processes:' "${cached_log}"
 if grep -q '[0-9] remote[,.]' "${cached_log}"; then
@@ -212,6 +218,16 @@ if grep -q '[0-9] remote[,.]' "${cached_log}"; then
     exit 1
 fi
 expect_in_file '^/work$' "${work_dir}/bazel-bin/third.txt"
+
+# Bazel compresses blobs above a threshold. The third output is large enough
+# to exercise this, and its resource name is recorded in Bazel's gRPC log.
+third_output="${work_dir}/bazel-bin/third.txt"
+read -r third_hash _ < <(sha256sum "${third_output}")
+third_size="$(wc -c <"${third_output}")"
+if ! grep -aqF "compressed-blobs/zstd/${third_hash}/${third_size}" "${cached_grpc_log}"; then
+    echo "expected a compressed ByteStream read of the third output in Bazel's gRPC log" >&2
+    exit 1
+fi
 
 # The host fingerprint depends on the host, not on the server process: after a
 # restart on the same data directory, the cached results are still valid.

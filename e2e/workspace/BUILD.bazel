@@ -14,5 +14,6 @@ genrule(
 genrule(
     name = "third",
     outs = ["third.txt"],
-    cmd = "echo 'tmp content' > /tmp/third && cat /tmp/third > $@ && echo $$PWD >> $@",
+    cmd = "echo 'tmp content' > /tmp/third && cat /tmp/third > $@ && echo $$PWD >> $@" +
+          " && head -c 262144 /dev/zero | tr '\\000' x >> $@",
 )

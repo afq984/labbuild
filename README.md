@@ -44,8 +44,12 @@ Then build with Bazel from another machine:
 bazel build //... \
   --remote_executor=grpc://build-host:8980 \
   --remote_header="authorization=Bearer $(cat token)" \
+  --remote_cache_compression \
   --remote_upload_local_results=false
 ```
+
+On slow links, `--remote_cache_compression` reduces transfers for compressible
+build inputs and outputs.
 
 Platforms that set the standard `OSFamily` and `ISA` exec properties work:
 labbuild accepts them when the host satisfies them. It also accepts Bazel's
