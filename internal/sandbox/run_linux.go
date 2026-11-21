@@ -198,7 +198,7 @@ func rootMount(args []string, root Root) ([]string, error) {
 }
 
 func hostMounts(args []string) ([]string, error) {
-	for _, dir := range []string{"/usr", "/bin", "/lib", "/lib64", "/etc"} {
+	for _, dir := range HostDirs {
 		info, err := os.Lstat(dir)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
