@@ -270,11 +270,16 @@ func TestQueryWriteStatus(t *testing.T) {
 	data := []byte("queried")
 	d := digest.OfBytes(data)
 
-	_, err := env.byteStream.QueryWriteStatus(t.Context(), &bytestream.QueryWriteStatusRequest{ResourceName: uploadName(d)})
-	wantCode(t, err, codes.NotFound)
+	resp, err := env.byteStream.QueryWriteStatus(t.Context(), &bytestream.QueryWriteStatusRequest{ResourceName: uploadName(d)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.GetComplete() || resp.GetCommittedSize() != 0 {
+		t.Errorf("got %v, want an incomplete upload of 0 bytes", resp)
+	}
 
 	env.put(t, data)
-	resp, err := env.byteStream.QueryWriteStatus(t.Context(), &bytestream.QueryWriteStatusRequest{ResourceName: uploadName(d)})
+	resp, err = env.byteStream.QueryWriteStatus(t.Context(), &bytestream.QueryWriteStatusRequest{ResourceName: uploadName(d)})
 	if err != nil {
 		t.Fatal(err)
 	}

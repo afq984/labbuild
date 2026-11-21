@@ -128,9 +128,8 @@ func recvError(err error) error {
 
 // QueryWriteStatus supports no resumption: uploads leave no state behind
 // until they are complete, so a blob is either fully committed or unknown.
-// It reports a blob that is in the CAS as complete, and NOT_FOUND for
-// anything else, which tells a client to start the upload again from offset
-// 0.
+// A blob in the CAS is complete. Otherwise the client starts again at
+// offset 0.
 func (s *byteStreamServer) QueryWriteStatus(ctx context.Context, req *bytestream.QueryWriteStatusRequest) (*bytestream.QueryWriteStatusResponse, error) {
 	_, d, err := parseWriteResourceName(req.GetResourceName())
 	if err != nil {
@@ -141,7 +140,10 @@ func (s *byteStreamServer) QueryWriteStatus(ctx context.Context, req *bytestream
 		return nil, storeError(err)
 	}
 	if len(missing) > 0 {
-		return nil, status.Errorf(codes.NotFound, "no upload of %v is in progress; uploads cannot be resumed, restart from offset 0", d)
+		// The spec calls for NOT_FOUND for an upload that never reached
+		// the service. We can't distinguish it from a dropped upload,
+		// and Bazel treats NOT_FOUND as fatal instead of restarting.
+		return &bytestream.QueryWriteStatusResponse{}, nil
 	}
 	return &bytestream.QueryWriteStatusResponse{CommittedSize: d.Size(), Complete: true}, nil
 }
