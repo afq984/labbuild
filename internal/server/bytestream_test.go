@@ -58,6 +58,20 @@ func uploadName(d digest.Digest) string {
 	return "uploads/6f1c1a1e-0000-4000-8000-000000000000/blobs/" + d.String()
 }
 
+func zstdUploadName(d digest.Digest) string {
+	return "uploads/6f1c1a1e-0000-4000-8000-000000000000/compressed-blobs/zstd/" + d.String()
+}
+
+func zstdFrame(t *testing.T, data []byte) []byte {
+	t.Helper()
+	enc, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer enc.Close()
+	return enc.EncodeAll(data, nil)
+}
+
 func TestRead(t *testing.T) {
 	env := newTestEnv(t)
 	data := patterned(3*readChunkSize + 100)
@@ -246,6 +260,70 @@ func TestWriteEmptyBlob(t *testing.T) {
 	}
 }
 
+func TestWriteZstd(t *testing.T) {
+	env := newTestEnv(t)
+	data := patterned(3*readChunkSize + 100)
+	d := digest.OfBytes(data)
+	name := zstdUploadName(d)
+	encoded := zstdFrame(t, data)
+	const split = 3 // even the frame header can span requests
+	resp, err := env.write(t,
+		&bytestream.WriteRequest{ResourceName: name, Data: encoded[:split]},
+		&bytestream.WriteRequest{WriteOffset: split, Data: encoded[split:], FinishWrite: true})
+	if want := int64(len(encoded)); err != nil || resp.GetCommittedSize() != want {
+		t.Fatalf("write got %v, %v, want committed size %d", resp, err, want)
+	}
+	got, _, err := env.read(t, &bytestream.ReadRequest{ResourceName: readName(d)})
+	if err != nil || !bytes.Equal(got, data) {
+		t.Errorf("blob after upload differs (err %v)", err)
+	}
+	query, err := env.byteStream.QueryWriteStatus(t.Context(), &bytestream.QueryWriteStatusRequest{ResourceName: name})
+	if err != nil || !query.GetComplete() || query.GetCommittedSize() != d.Size() {
+		t.Errorf("query got %v, %v, want complete at %d", query, err, d.Size())
+	}
+	resp, err = env.write(t, &bytestream.WriteRequest{ResourceName: name, Data: encoded[:split]})
+	if err != nil || resp.GetCommittedSize() != -1 {
+		t.Errorf("write of existing blob got %v, %v, want committed size -1", resp, err)
+	}
+}
+
+func TestWriteZstdErrors(t *testing.T) {
+	data := []byte("the blob")
+	d := digest.OfBytes(data)
+	name := zstdUploadName(d)
+	encoded := zstdFrame(t, data)
+	badChecksum := bytes.Clone(encoded)
+	badChecksum[len(badChecksum)-1] ^= 1
+	// Use a single last raw block to test the window limit with a tiny blob.
+	header := zstd.Header{WindowSize: 64 << 20}
+	largeWindow, err := header.AppendTo(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	largeWindow = append(largeWindow, byte(len(data)<<3|1), 0, 0)
+	largeWindow = append(largeWindow, data...)
+	for _, tt := range []struct {
+		name string
+		data []byte
+	}{
+		{"bad checksum", badChecksum},
+		{"truncated frame", encoded[:len(encoded)-1]},
+		{"oversized blob", zstdFrame(t, append(bytes.Clone(data), '!'))},
+		{"oversized window", largeWindow},
+		{"mismatched digest", zstdFrame(t, []byte("not blob"))},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			env := newTestEnv(t)
+			_, err := env.write(t, &bytestream.WriteRequest{ResourceName: name, Data: tt.data, FinishWrite: true})
+			wantCode(t, err, codes.InvalidArgument)
+			if env.has(t, d) {
+				t.Error("a failed upload stored the blob")
+			}
+			env.wantIncomplete(t, name, 0)
+		})
+	}
+}
+
 func TestWriteErrors(t *testing.T) {
 	data := []byte("0123456789")
 	d := digest.OfBytes(data)
@@ -281,7 +359,7 @@ func TestWriteErrors(t *testing.T) {
 		{"bad resource name", []*bytestream.WriteRequest{{ResourceName: "uploads/u/blobs/nope", Data: data, FinishWrite: true}}},
 		{"read resource name", []*bytestream.WriteRequest{{ResourceName: readName(d), Data: data, FinishWrite: true}}},
 		{"instance name", []*bytestream.WriteRequest{{ResourceName: "main/" + name, Data: data, FinishWrite: true}}},
-		{"compressed", []*bytestream.WriteRequest{{ResourceName: "uploads/u/compressed-blobs/zstd/" + d.String(), Data: data, FinishWrite: true}}},
+		{"unknown compressor", []*bytestream.WriteRequest{{ResourceName: "uploads/u/compressed-blobs/gzip/" + d.String(), Data: data, FinishWrite: true}}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -399,6 +477,52 @@ func TestResumeWrite(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestResumeWriteZstd(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store, err := cas.NewDiskStore(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		env := newTestEnv(t, func(c *Config) { c.Blobs = store })
+		data := patterned(3*readChunkSize + 100)
+		d := digest.OfBytes(data)
+		name := zstdUploadName(d)
+		const offset = readChunkSize + 7
+
+		var buf bytes.Buffer
+		enc, err := zstd.NewWriter(&buf, zstd.WithEncoderConcurrency(1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer enc.Close()
+		if _, err := enc.Write(data[:offset]); err != nil {
+			t.Fatal(err)
+		}
+		// Flush a block, leaving the frame unfinished when the stream stops.
+		if err := enc.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		stream, cancel := env.beginWrite(t, name, buf.Bytes())
+		cancel()
+		_, err = stream.CloseAndRecv()
+		wantCode(t, err, codes.Canceled)
+		env.wantIncomplete(t, name, offset)
+
+		continuation := zstdFrame(t, data[offset:])
+		const split = 19
+		resp, err := env.write(t,
+			&bytestream.WriteRequest{ResourceName: name, WriteOffset: offset, Data: continuation[:split]},
+			&bytestream.WriteRequest{WriteOffset: offset + split, Data: continuation[split:], FinishWrite: true})
+		if want := offset + int64(len(continuation)); err != nil || resp.GetCommittedSize() != want {
+			t.Fatalf("resume got %v, %v, want committed size %d", resp, err, want)
+		}
+		got, _, err := env.read(t, &bytestream.ReadRequest{ResourceName: readName(d)})
+		if err != nil || !bytes.Equal(got, data) {
+			t.Fatalf("blob after resumption differs (err %v)", err)
+		}
+	})
 }
 
 func TestRestartWrite(t *testing.T) {

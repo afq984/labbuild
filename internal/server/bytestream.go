@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 
 	"github.com/klauspost/compress/zstd"
 	"google.golang.org/genproto/googleapis/bytestream"
@@ -18,6 +19,9 @@ import (
 
 // readChunkSize is the most data sent in one ReadResponse.
 const readChunkSize = 64 << 10
+
+// maxZstdWindow bounds the amount of history a client can ask a decoder to keep.
+const maxZstdWindow = 32 << 20
 
 // byteStreamServer implements the ByteStream service for CAS blobs.
 type byteStreamServer struct {
@@ -129,7 +133,7 @@ func (s *byteStreamServer) Write(stream bytestream.ByteStream_WriteServer) error
 		return recvError(err)
 	}
 	name := req.GetResourceName()
-	_, d, err := parseWriteResourceName(name)
+	_, d, compressed, err := parseWriteResourceName(name)
 	if err != nil {
 		return err
 	}
@@ -146,7 +150,11 @@ func (s *byteStreamServer) Write(stream bytestream.ByteStream_WriteServer) error
 	}
 	if len(missing) == 0 {
 		s.uploads.discard(name)
-		return stream.SendAndClose(&bytestream.WriteResponse{CommittedSize: d.Size()})
+		size := d.Size()
+		if compressed {
+			size = -1
+		}
+		return stream.SendAndClose(&bytestream.WriteResponse{CommittedSize: size})
 	}
 
 	up, err := s.uploads.start(name, s.blobs, d, req.GetWriteOffset())
@@ -161,22 +169,96 @@ func (s *byteStreamServer) Write(stream bytestream.ByteStream_WriteServer) error
 			s.uploads.discard(name)
 		}
 	}()
-	for {
-		if err := up.accept(req, name); err != nil {
-			return err
+	input := &writeRequestReader{stream: stream, name: name, first: req, wireOffset: uint64(req.GetWriteOffset())}
+	if compressed {
+		err = receiveZstd(up, input)
+	} else {
+		_, err = io.Copy(up, input)
+	}
+	if input.recvErr != nil {
+		// The decoder runs synchronously. All decoded bytes have reached Put
+		// before we park and let QueryWriteStatus see the final offset.
+		park = true
+		return recvError(input.recvErr)
+	}
+	if input.requestErr != nil {
+		return input.requestErr
+	}
+	if err != nil {
+		if _, ok := status.FromError(err); compressed && !ok {
+			return status.Errorf(codes.InvalidArgument, "decoding zstd upload: %v", err)
 		}
-		if req.GetFinishWrite() {
-			break
-		}
-		if req, err = stream.Recv(); err != nil {
-			park = true
-			return recvError(err)
-		}
+		return err
+	}
+	// Bazel expects the final offset in this stream. QueryWriteStatus uses
+	// the uncompressed offset so a later stream can start a fresh frame.
+	if input.wireOffset > math.MaxInt64 {
+		return status.Error(codes.InvalidArgument, "final write offset exceeds the range of committed_size")
 	}
 	if err := up.finish(); err != nil {
 		return err
 	}
-	return stream.SendAndClose(&bytestream.WriteResponse{CommittedSize: up.received})
+	return stream.SendAndClose(&bytestream.WriteResponse{CommittedSize: int64(input.wireOffset)})
+}
+
+func receiveZstd(up *upload, input io.Reader) error {
+	dec, err := zstd.NewReader(input, zstd.WithDecoderConcurrency(1),
+		zstd.WithDecoderMaxWindow(maxZstdWindow), zstd.WithDecoderMaxMemory(maxZstdWindow))
+	if err != nil {
+		return storeError(err)
+	}
+	defer dec.Close()
+	_, err = io.Copy(up, dec)
+	return err
+}
+
+// writeRequestReader presents the data fields of a single Write stream in
+// order. It records RPC errors separately because a decoder can turn a failed
+// read into a truncated-frame error.
+type writeRequestReader struct {
+	stream     bytestream.ByteStream_WriteServer
+	name       string
+	first      *bytestream.WriteRequest
+	wireOffset uint64
+	data       []byte
+	finished   bool
+	requestErr error
+	recvErr    error
+}
+
+func (r *writeRequestReader) Read(p []byte) (int, error) {
+	for len(r.data) == 0 {
+		if r.finished || r.recvErr != nil {
+			return 0, io.EOF
+		}
+		if r.requestErr != nil {
+			return 0, r.requestErr
+		}
+		req := r.first
+		r.first = nil
+		if req == nil {
+			req, r.recvErr = r.stream.Recv()
+			if r.recvErr != nil {
+				return 0, io.EOF
+			}
+		}
+		if n := req.GetResourceName(); n != "" && n != r.name {
+			r.requestErr = status.Errorf(codes.InvalidArgument, "resource_name %q differs from %q of the first request", n, r.name)
+			return 0, r.requestErr
+		}
+		// In REAPI, subsequent offsets are "the sum of the first request's
+		// 'WriteRequest.write_offset' and the total size of all the compressed
+		// data bundles in the previous requests." Identity uploads use the
+		// same arithmetic with uncompressed data.
+		if r.requestErr = checkWriteOffset(req.GetWriteOffset(), r.wireOffset); r.requestErr != nil {
+			return 0, r.requestErr
+		}
+		r.data, r.finished = req.GetData(), req.GetFinishWrite()
+		r.wireOffset += uint64(len(r.data))
+	}
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	return n, nil
 }
 
 // recvError reports a stream closed by the client without finish_write as
@@ -188,11 +270,12 @@ func recvError(err error) error {
 	return err
 }
 
-// QueryWriteStatus reports the full size of a blob in the CAS, the received
-// size of an interrupted upload, or zero when there is no resumable state.
+// QueryWriteStatus reports uncompressed sizes, either the full size of a blob
+// in the CAS, the received size of an interrupted upload, or zero when there
+// is no resumable state.
 func (s *byteStreamServer) QueryWriteStatus(ctx context.Context, req *bytestream.QueryWriteStatusRequest) (*bytestream.QueryWriteStatusResponse, error) {
 	name := req.GetResourceName()
-	_, d, err := parseWriteResourceName(name)
+	_, d, _, err := parseWriteResourceName(name)
 	if err != nil {
 		return nil, err
 	}
@@ -213,26 +296,21 @@ func (s *byteStreamServer) QueryWriteStatus(ctx context.Context, req *bytestream
 	return &bytestream.QueryWriteStatusResponse{CommittedSize: d.Size(), Complete: true}, nil
 }
 
-// accept checks one request against the upload so far and passes its data on.
-func (up *upload) accept(req *bytestream.WriteRequest, firstName string) error {
-	if n := req.GetResourceName(); n != "" && n != firstName {
-		return status.Errorf(codes.InvalidArgument, "resource_name %q differs from %q of the first request", n, firstName)
+// Write feeds uncompressed bytes to the upload's verified Put.
+func (up *upload) Write(data []byte) (int, error) {
+	if int64(len(data)) > up.digest.Size()-up.received {
+		return 0, status.Errorf(codes.InvalidArgument, "more than the %d bytes of blob %v were sent", up.digest.Size(), up.digest)
 	}
-	if err := checkWriteOffset(req.GetWriteOffset(), up.received); err != nil {
-		return err
-	}
-	if int64(len(req.GetData())) > up.digest.Size()-up.received {
-		return status.Errorf(codes.InvalidArgument, "more than the %d bytes of blob %v were sent", up.digest.Size(), up.digest)
-	}
-	if _, err := up.pipe.Write(req.GetData()); err != nil {
+	n, err := up.pipe.Write(data)
+	up.received += int64(n)
+	if err != nil {
 		// Put gave up before the end; its error is the reason.
 		if putErr := up.wait(); putErr != nil {
-			return storeError(putErr)
+			return n, storeError(putErr)
 		}
-		return storeError(err)
+		return n, storeError(err)
 	}
-	up.received += int64(len(req.GetData()))
-	return nil
+	return n, nil
 }
 
 // finish ends the data and returns the result of storing the blob. Put
@@ -245,8 +323,8 @@ func (up *upload) finish() error {
 	return nil
 }
 
-func checkWriteOffset(offset, received int64) error {
-	if offset != received {
+func checkWriteOffset(offset int64, received uint64) error {
+	if offset < 0 || uint64(offset) != received {
 		return status.Errorf(codes.InvalidArgument, "write_offset is %d but %d bytes were received so far", offset, received)
 	}
 	return nil

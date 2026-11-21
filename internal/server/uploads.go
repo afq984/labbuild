@@ -109,7 +109,9 @@ func (r *uploadRegistry) start(name string, store cas.Store, d digest.Digest, of
 	}
 	up := r.pending[name]
 	if offset != 0 {
-		if err := checkWriteOffset(offset, up.offset()); err != nil {
+		// In REAPI the first write_offset "refers to the offset in the
+		// uncompressed form of the blob", even for a compressed stream.
+		if err := checkWriteOffset(offset, uint64(up.offset())); err != nil {
 			return nil, err
 		}
 		r.stopTimer(up)
@@ -207,7 +209,7 @@ type upload struct {
 	pipe     *io.PipeWriter
 	done     chan struct{}
 	err      error // result of Put, readable after done closes
-	received int64
+	received int64 // uncompressed bytes written to the pipe
 	timer    *time.Timer
 }
 

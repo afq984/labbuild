@@ -14,13 +14,14 @@ import (
 
 // Resource names are "{instance_name}/" followed by one of
 //
-//	blobs/{hash}/{size}                                  (read)
-//	compressed-blobs/zstd/{hash}/{size}                  (read)
-//	uploads/{uuid}/blobs/{hash}/{size}[/{metadata...}]   (write)
+//	blobs/{hash}/{size}                                                      (read)
+//	compressed-blobs/zstd/{hash}/{size}                                      (read)
+//	uploads/{uuid}/blobs/{hash}/{size}[/{metadata...}]                        (write)
+//	uploads/{uuid}/compressed-blobs/zstd/{hash}/{size}[/{metadata...}]        (write)
 //
-// and the "compressed-blobs" variants of both. The instance name is empty, so
-// the leading "/" is omitted. The keywords below cannot be part of an instance
-// name, which is how a non-empty instance name is recognised.
+// The instance name is empty, so the leading "/" is omitted. The keywords
+// below cannot be part of an instance name, which is how a non-empty instance
+// name is recognised.
 var resourceKeywords = []string{"blobs", "uploads", "compressed-blobs", "actions", "actionResults", "operations", "capabilities"}
 
 // parseReadResourceName returns the blob digest and whether the client wants zstd.
@@ -33,7 +34,7 @@ func parseReadResourceName(name string) (digest.Digest, bool, error) {
 	switch {
 	case compressed && len(parts) == 4:
 		if parts[1] != "zstd" {
-			return digest.Digest{}, false, errBadResourceName(name, "only zstd compression is supported")
+			return digest.Digest{}, false, errUnsupportedCompressor(name)
 		}
 	case parts[0] == "blobs" && len(parts) == 3:
 	default:
@@ -43,25 +44,34 @@ func parseReadResourceName(name string) (digest.Digest, bool, error) {
 	return d, compressed, err
 }
 
-// parseWriteResourceName returns the upload id and the digest of the blob
-// that a ByteStream Write sends.
-func parseWriteResourceName(name string) (uuid string, d digest.Digest, err error) {
+// parseWriteResourceName returns the upload ID, blob digest and whether the
+// client sends zstd.
+func parseWriteResourceName(name string) (uuid string, d digest.Digest, compressed bool, err error) {
 	parts, err := splitResourceName(name)
 	if err != nil {
-		return "", digest.Digest{}, err
+		return "", digest.Digest{}, false, err
 	}
-	const want = "want uploads/{uuid}/blobs/{hash}/{size}"
-	if parts[0] != "uploads" || len(parts) < 4 {
-		return "", digest.Digest{}, errBadResourceName(name, want)
+	const want = "want uploads/{uuid}/blobs/{hash}/{size} or uploads/{uuid}/compressed-blobs/zstd/{hash}/{size}"
+	if parts[0] != "uploads" || len(parts) < 5 || parts[1] == "" {
+		return "", digest.Digest{}, false, errBadResourceName(name, want)
 	}
-	if parts[2] == "compressed-blobs" {
-		return "", digest.Digest{}, errCompressed(name)
+	parts, uuid = parts[2:], parts[1]
+	switch parts[0] {
+	case "compressed-blobs":
+		if parts[1] != "zstd" {
+			return "", digest.Digest{}, false, errUnsupportedCompressor(name)
+		}
+		if len(parts) < 4 {
+			return "", digest.Digest{}, false, errBadResourceName(name, want)
+		}
+		compressed = true
+		parts = parts[1:]
+	case "blobs":
+	default:
+		return "", digest.Digest{}, false, errBadResourceName(name, want)
 	}
-	if parts[2] != "blobs" || len(parts) < 5 || parts[1] == "" {
-		return "", digest.Digest{}, errBadResourceName(name, want)
-	}
-	d, err = parseBlobDigest(name, parts[3], parts[4])
-	return parts[1], d, err
+	d, err = parseBlobDigest(name, parts[1], parts[2])
+	return uuid, d, compressed, err
 }
 
 // splitResourceName splits name into its segments after making sure that it
@@ -92,7 +102,6 @@ func errBadResourceName(name, reason string) error {
 	return status.Errorf(codes.InvalidArgument, "invalid resource name %q: %s", name, reason)
 }
 
-func errCompressed(name string) error {
-	return status.Errorf(codes.InvalidArgument,
-		"invalid resource name %q: compressed blobs are not supported, use blobs/", name)
+func errUnsupportedCompressor(name string) error {
+	return errBadResourceName(name, "only zstd compression is supported")
 }

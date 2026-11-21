@@ -26,6 +26,7 @@ func (s *capabilitiesServer) GetCapabilities(ctx context.Context, req *repb.GetC
 			ActionCacheUpdateCapabilities: &repb.ActionCacheUpdateCapabilities{UpdateEnabled: false},
 			MaxBatchTotalSizeBytes:        maxBatchTotalSize,
 			SymlinkAbsolutePathStrategy:   repb.SymlinkAbsolutePathStrategy_DISALLOWED,
+			SupportedCompressors:          []repb.Compressor_Value{repb.Compressor_ZSTD},
 		},
 		ExecutionCapabilities: &repb.ExecutionCapabilities{
 			DigestFunction:  repb.DigestFunction_SHA256,

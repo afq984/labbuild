@@ -48,13 +48,16 @@ func TestParseReadResourceNameErrors(t *testing.T) {
 
 func TestParseWriteResourceName(t *testing.T) {
 	d := digest.OfBytes([]byte("blob"))
-	for _, suffix := range []string{"", "/metadata", "/a/b"} {
-		uuid, got, err := parseWriteResourceName("uploads/u-1/blobs/" + d.String() + suffix)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if uuid != "u-1" || got != d {
-			t.Errorf("got %q, %v; want u-1, %v", uuid, got, d)
+	for _, prefix := range []string{"blobs/", "compressed-blobs/zstd/"} {
+		for _, suffix := range []string{"", "/metadata", "/a/b"} {
+			name := "uploads/u-1/" + prefix + d.String() + suffix
+			uuid, got, compressed, err := parseWriteResourceName(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if uuid != "u-1" || got != d || compressed != (prefix != "blobs/") {
+				t.Errorf("parsed %q as UUID %q, digest %v, compressed %v", name, uuid, got, compressed)
+			}
 		}
 	}
 }
@@ -62,19 +65,20 @@ func TestParseWriteResourceName(t *testing.T) {
 func TestParseWriteResourceNameErrors(t *testing.T) {
 	hash := digest.OfBytes([]byte("blob")).Hash()
 	tests := map[string]string{
-		"empty":         "",
-		"read name":     "blobs/" + hash + "/3",
-		"no uuid":       "uploads//blobs/" + hash + "/3",
-		"no digest":     "uploads/u/blobs",
-		"no size":       "uploads/u/blobs/" + hash,
-		"bad hash":      "uploads/u/blobs/" + strings.Repeat("g", 64) + "/3",
-		"not blobs":     "uploads/u/other/" + hash + "/3",
-		"instance name": "main/uploads/u/blobs/" + hash + "/3",
-		"compressed":    "uploads/u/compressed-blobs/zstd/" + hash + "/3",
+		"empty":                   "",
+		"read name":               "blobs/" + hash + "/3",
+		"no uuid":                 "uploads//blobs/" + hash + "/3",
+		"no digest":               "uploads/u/blobs",
+		"no size":                 "uploads/u/blobs/" + hash,
+		"bad hash":                "uploads/u/blobs/" + strings.Repeat("g", 64) + "/3",
+		"not blobs":               "uploads/u/other/" + hash + "/3",
+		"instance name":           "main/uploads/u/blobs/" + hash + "/3",
+		"unknown compressor":      "uploads/u/compressed-blobs/gzip/" + hash + "/3",
+		"missing compressed size": "uploads/u/compressed-blobs/zstd/" + hash,
 	}
 	for name, resource := range tests {
 		t.Run(name, func(t *testing.T) {
-			_, _, err := parseWriteResourceName(resource)
+			_, _, _, err := parseWriteResourceName(resource)
 			wantCode(t, err, codes.InvalidArgument)
 		})
 	}

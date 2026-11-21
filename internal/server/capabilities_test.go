@@ -27,8 +27,11 @@ func TestGetCapabilities(t *testing.T) {
 	if got := cache.GetSymlinkAbsolutePathStrategy(); got != repb.SymlinkAbsolutePathStrategy_DISALLOWED {
 		t.Errorf("symlink strategy = %v, want DISALLOWED", got)
 	}
-	if len(cache.GetSupportedCompressors()) != 0 {
-		t.Errorf("supported compressors = %v, want none", cache.GetSupportedCompressors())
+	if compressors := cache.GetSupportedCompressors(); len(compressors) != 1 || compressors[0] != repb.Compressor_ZSTD {
+		t.Errorf("supported compressors = %v, want [ZSTD]", compressors)
+	}
+	if compressors := cache.GetSupportedBatchUpdateCompressors(); len(compressors) != 0 {
+		t.Errorf("supported batch update compressors = %v, want none", compressors)
 	}
 	if got.GetExecutionCapabilities().GetExecEnabled() {
 		t.Error("execution is advertised as enabled without an executor")
