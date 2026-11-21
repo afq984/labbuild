@@ -17,7 +17,7 @@ Design goals:
 ## Status
 
 Early development. A single host can serve as a remote cache and remote
-executor for Bazel, but there is no TLS and there are no resource limits yet.
+executor for Bazel, but there is no TLS.
 Actions run against the host's own `/usr`, so the host needs the tools that
 the build's toolchains expect. Toolchains that Bazel downloads work anywhere.
 Cached results stay valid across restarts and until the host's system
@@ -49,6 +49,9 @@ bazel build //... \
 
 The connection is not encrypted, so only use this on a network you trust, or
 tunnel it, for example with `ssh -L 8980:localhost:8980 build-host`.
+
+To limit the memory and processes of actions, run labbuild in a delegated
+cgroup; see [docs/running.md](docs/running.md).
 
 ## License
 

@@ -90,8 +90,11 @@ but is not part of the action must be accounted for by labbuild.
   network namespaces, a read-only root filesystem taken from its environment,
   and a private `/tmp`. The sandbox has no network access and cannot see the
   CAS, other build directories, or labbuild's sockets.
-- Each action runs in its own cgroup. When the action exits or times out, the
-  whole cgroup is killed, and labbuild waits until it is empty.
+- When the action exits or times out, labbuild kills the init process of the
+  sandbox's PID namespace, which takes down every process in it, and waits
+  until all are gone, so nothing outlives the action. When labbuild has a delegated cgroup, each action also runs in
+  its own cgroup with memory and process limits. Teardown does not depend on
+  it.
 - Nothing survives from one action to the next: no persistent workers, no shared
   caches, and no reused sandboxes.
 
