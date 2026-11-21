@@ -9,6 +9,7 @@ package server
 
 import (
 	repb "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
+	"google.golang.org/genproto/googleapis/bytestream"
 	"google.golang.org/grpc"
 
 	"github.com/afq984/labbuild/internal/cas"
@@ -35,8 +36,11 @@ func ServerOptions() []grpc.ServerOption {
 	}
 }
 
-// Register registers the services on s, backed by the given CAS.
+// Register registers the services on s, backed by the given CAS. It takes a
+// *grpc.Server rather than a grpc.ServiceRegistrar because the ByteStream
+// package requires one.
 func Register(s *grpc.Server, blobs cas.Store) {
 	repb.RegisterCapabilitiesServer(s, &capabilitiesServer{})
 	repb.RegisterContentAddressableStorageServer(s, &casServer{blobs: blobs})
+	bytestream.RegisterByteStreamServer(s, &byteStreamServer{blobs: blobs})
 }
