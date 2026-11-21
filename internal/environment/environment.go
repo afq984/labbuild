@@ -10,8 +10,8 @@
 package environment
 
 import (
-	"crypto/rand"
 	"fmt"
+	"sync"
 
 	repb "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 )
@@ -30,20 +30,30 @@ type Environment struct {
 	Fingerprint string
 }
 
-// Set holds the environments a server offers.
+// Set holds the environments a server offers. It is safe for concurrent
+// use.
 type Set struct {
+	mu   sync.RWMutex
 	host Environment
 }
 
-// NewSet returns a Set holding only the host environment.
+// NewSet returns a Set holding only the host environment, with the given
+// fingerprint (see HostFingerprint).
 //
 // The host environment runs actions on directories of the host's own root
-// filesystem. It is meant for development: the host can change at any time,
-// for example through a package upgrade, and labbuild cannot tell. Its
-// fingerprint is therefore chosen at random for each Set, so that cached
-// results never outlive the server process that produced them.
-func NewSet() *Set {
-	return &Set{host: Environment{Name: HostName, Fingerprint: "random:" + rand.Text()}}
+// filesystem. The host can change at any time, for example through a package
+// upgrade, so the owner of the Set must keep its fingerprint current with
+// SetHostFingerprint.
+func NewSet(hostFingerprint string) *Set {
+	return &Set{host: Environment{Name: HostName, Fingerprint: hostFingerprint}}
+}
+
+// SetHostFingerprint replaces the fingerprint of the host environment.
+// Executions that already started keep the fingerprint they resolved.
+func (s *Set) SetHostFingerprint(fingerprint string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.host.Fingerprint = fingerprint
 }
 
 // Resolve returns the environment that platform selects. For now only the
@@ -54,12 +64,16 @@ func (s *Set) Resolve(platform *repb.Platform) (Environment, error) {
 	if props := platform.GetProperties(); len(props) > 0 {
 		return Environment{}, fmt.Errorf("unsupported platform property %q: labbuild does not support platform properties yet", props[0].GetName())
 	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.host, nil
 }
 
 // Fingerprint returns the current fingerprint of the environment with the
 // given name, or false if there is no such environment.
 func (s *Set) Fingerprint(name string) (string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if name == s.host.Name {
 		return s.host.Fingerprint, true
 	}

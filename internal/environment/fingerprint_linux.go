@@ -1,0 +1,174 @@
+package environment
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"hash"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"runtime"
+	"syscall"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/afq984/labbuild/internal/sandbox"
+)
+
+// HostFingerprint describes the host environment as it is now: what an
+// action running on sandbox.HostRoot can observe of the host. It changes when
+// the sandbox, Bubblewrap, the kernel or anything below sandbox.HostDirs
+// changes, for example after a package update, and not when the server
+// restarts.
+//
+// It covers file metadata, not file content. Hashing the content of the
+// roughly half a million files below /usr would take minutes, whereas
+// reading their metadata takes a couple of seconds. The metadata is enough
+// because a file's change time (ctime) cannot be set by unprivileged
+// programs: any write, rename or permission change updates it, even when the
+// modification time is put back.
+func HostFingerprint(ctx context.Context) (string, error) {
+	bwrap, err := sandbox.BubblewrapVersion()
+	if err != nil {
+		return "", err
+	}
+	var uts unix.Utsname
+	if err := unix.Uname(&uts); err != nil {
+		return "", fmt.Errorf("read the kernel release: %w", err)
+	}
+	header := []string{
+		sandbox.Version,
+		bwrap,
+		runtime.GOOS,
+		runtime.GOARCH,
+		unix.ByteSliceToString(uts.Release[:]),
+	}
+	fp, err := fingerprintTrees(ctx, header, sandbox.HostDirs)
+	if err != nil {
+		return "", err
+	}
+	return "host:" + fp, nil
+}
+
+// fingerprintTrees returns the hex SHA-256 of header and the metadata of
+// everything below roots. Roots are separate parameters so that tests can
+// use their own directories.
+//
+// The description is streamed into the hash. Every field is length-prefixed
+// or fixed-size, so no file name, which may hold any byte but NUL and /, can
+// make two different trees produce the same description.
+func fingerprintTrees(ctx context.Context, header, roots []string) (string, error) {
+	h := &describer{Hash: sha256.New()}
+	for _, s := range header {
+		h.str(s)
+	}
+	for _, root := range roots {
+		if err := describeRoot(ctx, h, root); err != nil {
+			return "", err
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// Kinds of root, and the marker for a directory that cannot be read.
+const (
+	rootAbsent  = "absent"
+	rootSymlink = "symlink"
+	rootTree    = "tree"
+	unreadable  = "unreadable"
+)
+
+// describeRoot adds root to h: its absence, its symlink target, or the
+// entries below it. A symlink is described, not followed, because the sandbox
+// recreates it as a symlink.
+func describeRoot(ctx context.Context, h *describer, root string) error {
+	h.str(root)
+	info, err := os.Lstat(root)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		h.str(rootAbsent)
+		return nil
+	case err != nil:
+		return fmt.Errorf("inspect %s: %w", root, err)
+	case info.Mode()&fs.ModeSymlink != 0:
+		target, err := os.Readlink(root)
+		if err != nil {
+			return fmt.Errorf("read symlink %s: %w", root, err)
+		}
+		h.str(rootSymlink)
+		h.str(target)
+		return nil
+	}
+
+	h.str(rootTree)
+	return filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			// The walk reports a directory it cannot list after it
+			// reported the directory itself. Actions run as the same
+			// user and cannot list it either, so a marker is all
+			// there is to record.
+			if d != nil && d.IsDir() && errors.Is(err, fs.ErrPermission) {
+				h.str(unreadable)
+				return fs.SkipDir
+			}
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return describeEntry(h, root, path, d)
+	})
+}
+
+// describeEntry adds one file, directory or symlink to h. An entry that
+// disappeared since the walk listed it is an error: the tree was changing
+// while it was read, so what was read describes no state of the host.
+func describeEntry(h *describer, root, path string, d fs.DirEntry) error {
+	info, err := d.Info()
+	if err != nil {
+		return err
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return fmt.Errorf("inspect %s: no file status", path)
+	}
+	rel, err := filepath.Rel(root, path)
+	if err != nil {
+		return err
+	}
+	mode := info.Mode()
+	target := ""
+	if mode&fs.ModeSymlink != 0 {
+		if target, err = os.Readlink(path); err != nil {
+			return err
+		}
+	}
+
+	h.str(rel)
+	h.number(uint64(mode.Type()))
+	h.number(uint64(mode & (fs.ModePerm | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky)))
+	h.number(uint64(info.Size()))
+	h.number(uint64(info.ModTime().UnixNano()))
+	h.number(uint64(st.Ctim.Nano()))
+	h.str(target)
+	return nil
+}
+
+// A describer writes the canonical description into a hash.
+type describer struct {
+	hash.Hash
+}
+
+// str writes s with its length, so that adjacent fields cannot run together.
+func (d *describer) str(s string) {
+	d.number(uint64(len(s)))
+	d.Write([]byte(s)) // Hash writes never fail.
+}
+
+func (d *describer) number(n uint64) {
+	d.Write(binary.BigEndian.AppendUint64(nil, n))
+}

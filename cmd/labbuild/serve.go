@@ -146,6 +146,11 @@ func newGRPCServer(ctx context.Context, cfg serveConfig, logger *slog.Logger) (*
 		return nil, err
 	}
 
+	hostFingerprint, err := environment.HostFingerprint(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("fingerprint the host: %w", err)
+	}
+
 	opts := append(server.ServerOptions(),
 		grpc.ChainUnaryInterceptor(logUnaryInterceptor(logger), auth.UnaryInterceptor(token)),
 		grpc.ChainStreamInterceptor(logStreamInterceptor(logger), auth.StreamInterceptor(token)),
@@ -154,7 +159,7 @@ func newGRPCServer(ctx context.Context, cfg serveConfig, logger *slog.Logger) (*
 	server.Register(grpcServer, server.Config{
 		Blobs:        blobs,
 		Results:      results,
-		Environments: environment.NewSet(),
+		Environments: environment.NewSet(hostFingerprint),
 		Executor:     executor,
 		Lifetime:     ctx,
 	})

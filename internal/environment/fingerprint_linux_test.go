@@ -1,0 +1,162 @@
+package environment
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+// fingerprintOf fingerprints roots with a fixed header.
+func fingerprintOf(t *testing.T, roots ...string) string {
+	t.Helper()
+	fp, err := fingerprintTrees(t.Context(), []string{"header"}, roots)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fp
+}
+
+func write(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFingerprintTreesChanges(t *testing.T) {
+	tests := map[string]func(t *testing.T, root string){
+		"new file": func(t *testing.T, root string) {
+			write(t, filepath.Join(root, "new"), "x")
+		},
+		"write to a file": func(t *testing.T, root string) {
+			write(t, filepath.Join(root, "dir", "file"), "other content")
+		},
+		"write of the same size": func(t *testing.T, root string) {
+			write(t, filepath.Join(root, "dir", "file"), "CONTENT")
+		},
+		"chmod": func(t *testing.T, root string) {
+			if err := os.Chmod(filepath.Join(root, "dir", "file"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"rename": func(t *testing.T, root string) {
+			if err := os.Rename(filepath.Join(root, "dir", "file"), filepath.Join(root, "dir", "renamed")); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"symlink target": func(t *testing.T, root string) {
+			link := filepath.Join(root, "link")
+			if err := os.Remove(link); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("elsewhere", link); err != nil {
+				t.Fatal(err)
+			}
+		},
+	}
+	for name, change := range tests {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			if err := os.Mkdir(filepath.Join(root, "dir"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			write(t, filepath.Join(root, "dir", "file"), "content")
+			if err := os.Symlink("target", filepath.Join(root, "link")); err != nil {
+				t.Fatal(err)
+			}
+
+			before := fingerprintOf(t, root)
+			if again := fingerprintOf(t, root); again != before {
+				t.Fatal("the fingerprint of an unchanged tree changed")
+			}
+			change(t, root)
+			if after := fingerprintOf(t, root); after == before {
+				t.Error("the fingerprint did not change")
+			}
+		})
+	}
+}
+
+func TestFingerprintTreesRoots(t *testing.T) {
+	base := t.TempDir()
+	present := filepath.Join(base, "present")
+	absent := filepath.Join(base, "absent")
+	link := filepath.Join(base, "link")
+
+	if err := os.Symlink("usr/bin", link); err != nil {
+		t.Fatal(err)
+	}
+	asLink := fingerprintOf(t, absent, link)
+
+	if err := os.Mkdir(present, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := fingerprintOf(t, present, link); got == fingerprintOf(t, absent, link) {
+		t.Error("a root directory appearing did not change the fingerprint")
+	}
+
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if got := fingerprintOf(t, absent, link); got == asLink {
+		t.Error("a root symlink disappearing did not change the fingerprint")
+	}
+}
+
+func TestFingerprintTreesHeader(t *testing.T) {
+	root := t.TempDir()
+	a, err := fingerprintTrees(t.Context(), []string{"1"}, []string{root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := fingerprintTrees(t.Context(), []string{"2"}, []string{root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a == b {
+		t.Error("the header does not affect the fingerprint")
+	}
+}
+
+func TestFingerprintTreesNamesAreUnambiguous(t *testing.T) {
+	a, b := t.TempDir(), t.TempDir()
+	write(t, filepath.Join(a, "x\ny"), "")
+	write(t, filepath.Join(b, "x"), "")
+	write(t, filepath.Join(b, "y"), "")
+	if fingerprintOf(t, a) == fingerprintOf(t, b) {
+		t.Error("different trees have the same fingerprint")
+	}
+}
+
+func TestFingerprintTreesUnreadableDirectory(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read every directory")
+	}
+	root := t.TempDir()
+	locked := filepath.Join(root, "locked")
+	if err := os.Mkdir(locked, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(locked, "file"), "")
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(locked, 0o755) })
+
+	if _, err := fingerprintTrees(t.Context(), nil, []string{root}); err != nil {
+		t.Errorf("an unreadable directory failed the walk: %v", err)
+	}
+}
+
+func TestHostFingerprint(t *testing.T) {
+	if testing.Short() {
+		t.Skip("walks the host's system directories")
+	}
+	fp, err := HostFingerprint(t.Context())
+	if err != nil {
+		t.Skipf("cannot fingerprint this host: %v", err) // For example, without Bubblewrap.
+	}
+	if len(fp) != len("host:")+64 || fp[:5] != "host:" {
+		t.Errorf("fingerprint = %q, want host: and 64 hex digits", fp)
+	}
+}

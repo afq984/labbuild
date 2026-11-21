@@ -43,7 +43,7 @@ func newTestEnv(t *testing.T, options ...configOption) *testEnv {
 	env := &testEnv{
 		blobs:        cas.NewMemoryStore(),
 		results:      actioncache.NewMemoryStore(),
-		environments: environment.NewSet(),
+		environments: environment.NewSet("test-host"),
 	}
 
 	lis := bufconn.Listen(1 << 20)
