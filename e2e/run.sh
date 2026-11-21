@@ -48,11 +48,24 @@ token="e2e-test-token-$$"
 token_file="${tmpdir}/token"
 (umask 077 && printf '%s\n' "${token}" > "${token_file}")
 
+# With a systemd user manager, run the server in a scope with a delegated
+# cgroup, so that it limits the actions. Elsewhere it runs as it is and the
+# server warns that actions have no limits.
+server_prefix=()
+limits_expected=0
+if command -v systemd-run >/dev/null 2>&1 &&
+    XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" \
+        systemd-run --user --scope -p Delegate=yes --expand-environment=no --quiet true >/dev/null 2>&1; then
+    export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+    server_prefix=(systemd-run --user --scope -p Delegate=yes --expand-environment=no --quiet)
+    limits_expected=1
+fi
+
 # start_server starts labbuild serve on the data directory, waits until it
 # listens, and sets server_pid and addr. The log is truncated, so tests of a
 # server only see what that server logged.
 start_server() {
-    "${labbuild_bin}" serve \
+    "${server_prefix[@]}" "${labbuild_bin}" serve \
         --listen 127.0.0.1:0 \
         --data-dir "${data_dir}" \
         --token-file "${token_file}" \
@@ -170,6 +183,10 @@ expect_in_file() {
         exit 1
     fi
 }
+
+if [[ "${limits_expected}" -eq 1 ]]; then
+    expect_in_file 'limiting actions with cgroups' "${server_log}"
+fi
 
 remote_log="${tmpdir}/remote.log"
 bazel_build "${remote_log}" //:second //:third

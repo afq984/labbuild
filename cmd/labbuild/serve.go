@@ -19,6 +19,7 @@ import (
 	"github.com/afq984/labbuild/internal/actioncache"
 	"github.com/afq984/labbuild/internal/auth"
 	"github.com/afq984/labbuild/internal/cas"
+	"github.com/afq984/labbuild/internal/cgroup"
 	"github.com/afq984/labbuild/internal/environment"
 	"github.com/afq984/labbuild/internal/server"
 	"github.com/afq984/labbuild/internal/worker"
@@ -36,6 +37,16 @@ const (
 	// The walk takes seconds, so this keeps its cost negligible, while a
 	// host update is noticed within minutes.
 	hostFingerprintInterval = 5 * time.Minute
+
+	// actionPids limits the processes and threads of one action. Threads
+	// count, and rustc and Chrome use hundreds, so this only stops runaway
+	// forking.
+	actionPids = 16384
+
+	// Defaults for the memory limits, as percentages of physical memory.
+	// The total leaves room for the server and the host.
+	defaultActionMemoryPercent      = 25
+	defaultTotalActionMemoryPercent = 90
 )
 
 type serveConfig struct {
@@ -44,6 +55,10 @@ type serveConfig struct {
 	tokenFile string
 	jobs      int
 	verbose   bool
+
+	// Memory limits in bytes of one action and of all actions together.
+	// Zero means the default percentage of physical memory.
+	actionMemory, totalActionMemory size
 }
 
 func runServe(ctx context.Context, args []string, stderr io.Writer) int {
@@ -73,9 +88,11 @@ func parseServeFlags(args []string, stderr io.Writer) (serveConfig, int, bool) {
 	fs.StringVar(&cfg.dataDir, "data-dir", "", "directory for the CAS and action cache (required)")
 	fs.StringVar(&cfg.tokenFile, "token-file", "", "file containing the bearer token (required)")
 	fs.IntVar(&cfg.jobs, "jobs", runtime.NumCPU(), "number of actions that may run at once")
+	fs.Var(&cfg.actionMemory, "action-memory", "memory limit of one action, such as 16G or 512M (default 25% of physical memory)")
+	fs.Var(&cfg.totalActionMemory, "total-action-memory", "memory limit of all actions together (default 90% of physical memory)")
 	fs.BoolVar(&cfg.verbose, "verbose", false, "log each RPC at debug level")
 	fs.Usage = func() {
-		fmt.Fprintln(stderr, "Usage: labbuild serve --listen <addr> --data-dir <dir> --token-file <file> [--jobs <n>] [--verbose]")
+		fmt.Fprintln(stderr, "Usage: labbuild serve --listen <addr> --data-dir <dir> --token-file <file> [--jobs <n>] [--action-memory <size>] [--total-action-memory <size>] [--verbose]")
 		fmt.Fprintln(stderr)
 		fmt.Fprintln(stderr, "Serves the Remote Execution API cache and execution over plain TCP (TLS is not supported yet).")
 		fmt.Fprintln(stderr)
@@ -139,6 +156,7 @@ func newGRPCServer(ctx context.Context, cfg serveConfig, logger *slog.Logger) (*
 	if err != nil {
 		hostname = "labbuild"
 	}
+	cgroups, actionMemory := openCgroups(cfg, logger)
 	executor, err := worker.New(worker.Config{
 		Name:           hostname,
 		Blobs:          blobs,
@@ -146,6 +164,10 @@ func newGRPCServer(ctx context.Context, cfg serveConfig, logger *slog.Logger) (*
 		Jobs:           cfg.jobs,
 		DefaultTimeout: defaultActionTimeout,
 		MaxTimeout:     maxActionTimeout,
+		Cgroups:        cgroups,
+		ActionMemory:   actionMemory,
+		ActionPids:     actionPids,
+		Logger:         logger,
 	})
 	if err != nil {
 		return nil, err
@@ -173,6 +195,42 @@ func newGRPCServer(ctx context.Context, cfg serveConfig, logger *slog.Logger) (*
 		Lifetime:     ctx,
 	})
 	return grpcServer, nil
+}
+
+// openCgroups takes over the cgroup this process runs in, if it is delegated
+// to us, to limit the actions. It returns the cgroup and the memory limit of
+// one action. Without a usable cgroup it returns nil and runs actions without
+// limits: cache integrity does not depend on them, because the PID namespace
+// already guarantees that nothing survives an action.
+func openCgroups(cfg serveConfig, logger *slog.Logger) (*cgroup.Root, int64) {
+	root, actionMemory, err := tryOpenCgroups(cfg)
+	if err != nil {
+		logger.Warn("running actions without resource limits: " + err.Error())
+		return nil, 0
+	}
+	logger.Info("limiting actions with cgroups", "action_memory", actionMemory, "action_pids", actionPids)
+	return root, actionMemory
+}
+
+func tryOpenCgroups(cfg serveConfig) (*cgroup.Root, int64, error) {
+	actionMemory, total := int64(cfg.actionMemory), int64(cfg.totalActionMemory)
+	if actionMemory == 0 || total == 0 {
+		physical, err := physicalMemory()
+		if err != nil {
+			return nil, 0, fmt.Errorf("cannot find the default memory limits: %w", err)
+		}
+		if actionMemory == 0 {
+			actionMemory = physical / 100 * defaultActionMemoryPercent
+		}
+		if total == 0 {
+			total = physical / 100 * defaultTotalActionMemoryPercent
+		}
+	}
+	root, err := cgroup.Open("", total)
+	if err != nil {
+		return nil, 0, err
+	}
+	return root, actionMemory, nil
 }
 
 // watchHostFingerprint recomputes the host's fingerprint every interval until
