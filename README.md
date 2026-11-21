@@ -16,7 +16,38 @@ Design goals:
 
 ## Status
 
-Early development. Not usable yet.
+Early development. A single host can serve as a remote cache and remote
+executor for Bazel, but there is no TLS and there are no resource limits yet.
+Actions run against the host's own `/usr`, so the host needs the tools that
+the build's toolchains expect. Toolchains that Bazel downloads work anywhere.
+The action cache starts empty each time the server starts.
+
+## Usage
+
+labbuild needs Linux with [Bubblewrap](https://github.com/containers/bubblewrap)
+installed and unprivileged user namespaces enabled. Put the data directory on a
+filesystem with reflinks, such as Btrfs or XFS, so that input files are cloned
+rather than copied.
+
+Build and start the server:
+
+```sh
+go build ./cmd/labbuild
+(umask 077 && head -c 32 /dev/urandom | base64 > token)
+./labbuild serve --listen 0.0.0.0:8980 --data-dir /path/to/data --token-file token
+```
+
+Then build with Bazel from another machine:
+
+```sh
+bazel build //... \
+  --remote_executor=grpc://build-host:8980 \
+  --remote_header="authorization=Bearer $(cat token)" \
+  --remote_upload_local_results=false
+```
+
+The connection is not encrypted, so only use this on a network you trust, or
+tunnel it, for example with `ssh -L 8980:localhost:8980 build-host`.
 
 ## License
 
