@@ -1,0 +1,1 @@
+module(name = "labbuild_e2e")

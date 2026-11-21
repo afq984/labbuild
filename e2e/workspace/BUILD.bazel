@@ -1,0 +1,12 @@
+genrule(
+    name = "first",
+    outs = ["first.txt"],
+    cmd = "echo 'hello from first' > $@",
+)
+
+genrule(
+    name = "second",
+    srcs = [":first"],
+    outs = ["second.txt"],
+    cmd = "cat $< > $@ && echo 'and second' >> $@",
+)
