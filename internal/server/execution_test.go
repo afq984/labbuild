@@ -380,6 +380,7 @@ func TestExecuteDoesNotCacheUnclean(t *testing.T) {
 		{"do_not_cache", func(a *repb.Action) { a.DoNotCache = true }, execution.Outcome{Result: &repb.ActionResult{}}, nil, codes.OK, 0},
 		{"timeout", nil, execution.Outcome{Result: &repb.ActionResult{ExitCode: -1, StderrRaw: []byte("partial")}, TimedOut: true}, nil, codes.DeadlineExceeded, -1},
 		{"timeout with exit code 0", nil, execution.Outcome{Result: &repb.ActionResult{}, TimedOut: true}, nil, codes.DeadlineExceeded, 0},
+		{"message", nil, execution.Outcome{Result: &repb.ActionResult{}, Message: "out of memory"}, nil, codes.OK, 0},
 		{"executor error", nil, execution.Outcome{}, errors.New("sandbox failed"), codes.Internal, 0},
 		{"no result", nil, execution.Outcome{}, nil, codes.Internal, 0},
 	}
@@ -398,6 +399,9 @@ func TestExecuteDoesNotCacheUnclean(t *testing.T) {
 			}
 			resp := finalResponse(t, ops)
 			wantStatus(t, resp, tt.wantStatus)
+			if resp.GetMessage() != tt.outcome.Message {
+				t.Errorf("message = %q, want %q", resp.GetMessage(), tt.outcome.Message)
+			}
 			if tt.outcome.Result != nil && resp.GetResult().GetExitCode() != tt.wantExit {
 				t.Errorf("exit code = %d, want %d", resp.GetResult().GetExitCode(), tt.wantExit)
 			}

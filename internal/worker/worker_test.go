@@ -45,7 +45,9 @@ type testEnv struct {
 	worker    *worker.Worker
 }
 
-func newEnv(t *testing.T) *testEnv {
+// newEnv returns a worker with a fresh CAS and build root. Options adjust its
+// configuration.
+func newEnv(t *testing.T, options ...func(*worker.Config)) *testEnv {
 	t.Helper()
 	skipWithoutSandbox(t)
 	dir := t.TempDir()
@@ -54,14 +56,18 @@ func newEnv(t *testing.T) *testEnv {
 		t.Fatal(err)
 	}
 	buildRoot := filepath.Join(dir, "build")
-	w, err := worker.New(worker.Config{
+	cfg := worker.Config{
 		Name:           "test-worker",
 		Blobs:          store,
 		BuildRoot:      buildRoot,
 		Jobs:           2,
 		DefaultTimeout: 20 * time.Second,
 		MaxTimeout:     time.Minute,
-	})
+	}
+	for _, option := range options {
+		option(&cfg)
+	}
+	w, err := worker.New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}

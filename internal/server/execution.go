@@ -144,17 +144,21 @@ func (s *executionServer) outcomeResponse(xreq execution.Request, outcome execut
 	case outcome.TimedOut:
 		// Never cached (rule 6).
 		return &repb.ExecuteResponse{
-			Result: outcome.Result,
-			Status: status.New(codes.DeadlineExceeded, "the action ran past its timeout").Proto(),
+			Result:  outcome.Result,
+			Status:  status.New(codes.DeadlineExceeded, "the action ran past its timeout").Proto(),
+			Message: outcome.Message,
 		}
 	}
 
 	// Only clean results are cached (rule 6). A non-zero exit code is a
-	// normal result for the client, but not one to reuse.
-	if outcome.Result.GetExitCode() == 0 && !xreq.Action.GetDoNotCache() {
+	// normal result for the client, but not one to reuse. Neither is one
+	// with a message, such as an action killed for using too much memory.
+	if outcome.Result.GetExitCode() == 0 && !xreq.Action.GetDoNotCache() && outcome.Message == "" {
 		s.cacheResult(xreq, outcome.Result)
 	}
-	return s.response(s.lifetime, outcome.Result, false, req)
+	resp := s.response(s.lifetime, outcome.Result, false, req)
+	resp.Message = outcome.Message
+	return resp
 }
 
 // cacheResult records result in the action cache, unless the environment

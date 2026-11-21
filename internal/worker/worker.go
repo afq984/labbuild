@@ -15,15 +15,18 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"time"
 
 	repb "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
+	"golang.org/x/sys/unix"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/afq984/labbuild/internal/cas"
+	"github.com/afq984/labbuild/internal/cgroup"
 	"github.com/afq984/labbuild/internal/digest"
 	"github.com/afq984/labbuild/internal/environment"
 	"github.com/afq984/labbuild/internal/execution"
@@ -49,6 +52,18 @@ type Config struct {
 	// DefaultTimeout applies to actions that do not set a timeout, and
 	// actions that ask for more than MaxTimeout are rejected.
 	DefaultTimeout, MaxTimeout time.Duration
+
+	// Cgroups, if set, gives each action its own cgroup, limited to
+	// ActionMemory bytes of memory and ActionPids processes and threads.
+	// Without it, actions run without resource limits. The limits are
+	// not part of the action's identity: an action that hits one fails,
+	// and failed results are never cached (rule 6).
+	Cgroups      *cgroup.Root
+	ActionMemory int64
+	ActionPids   int64
+
+	// Logger receives debug messages. Nil discards them.
+	Logger *slog.Logger
 }
 
 // A Worker is an execution.Executor that runs actions in local sandboxes.
@@ -71,6 +86,11 @@ func New(cfg Config) (*Worker, error) {
 		return nil, fmt.Errorf("worker: jobs is %d, want at least 1", cfg.Jobs)
 	case cfg.DefaultTimeout <= 0 || cfg.MaxTimeout < cfg.DefaultTimeout:
 		return nil, errors.New("worker: want 0 < default timeout <= max timeout")
+	case cfg.Cgroups != nil && (cfg.ActionMemory < 1 || cfg.ActionPids < 1):
+		return nil, errors.New("worker: cgroups need a memory limit and a pids limit of at least 1")
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.New(slog.DiscardHandler)
 	}
 	if err := os.MkdirAll(cfg.BuildRoot, 0o755); err != nil {
 		return nil, fmt.Errorf("create build root: %w", err)
@@ -140,7 +160,7 @@ func (w *Worker) Execute(ctx context.Context, req execution.Request) (execution.
 	meta.InputFetchCompletedTimestamp = timestamppb.Now()
 
 	meta.ExecutionStartTimestamp = timestamppb.Now()
-	run, err := sandbox.Run(ctx, sandbox.Spec{
+	run, message, err := w.runSandbox(ctx, sandbox.Spec{
 		Args:    command.GetArguments(),
 		Env:     environ(command),
 		Root:    sandbox.HostRoot,
@@ -168,7 +188,62 @@ func (w *Worker) Execute(ctx context.Context, req execution.Request) (execution.
 		return execution.Outcome{}, fmt.Errorf("upload stderr: %w", err)
 	}
 	meta.WorkerCompletedTimestamp = timestamppb.Now()
-	return execution.Outcome{Result: result, TimedOut: run.TimedOut}, nil
+	return execution.Outcome{Result: result, TimedOut: run.TimedOut, Message: message}, nil
+}
+
+// runSandbox runs the spec in a cgroup of its own, if the worker has cgroups.
+// The message is non-empty if the action was killed for using too much
+// memory.
+func (w *Worker) runSandbox(ctx context.Context, spec sandbox.Spec) (result sandbox.Result, message string, err error) {
+	if w.cfg.Cgroups == nil {
+		result, err = sandbox.Run(ctx, spec)
+		return result, "", err
+	}
+	group, err := w.cfg.Cgroups.NewGroup(cgroup.Limits{Memory: w.cfg.ActionMemory, Pids: w.cfg.ActionPids})
+	if err != nil {
+		return sandbox.Result{}, "", fmt.Errorf("create the action's cgroup: %w", err)
+	}
+	spec.Cgroup = group.File()
+	result, runErr := sandbox.Run(ctx, spec)
+	// Close even if the run failed: it kills whatever is left and removes
+	// the cgroup.
+	stats, closeErr := group.Close()
+	if closeErr != nil {
+		return sandbox.Result{}, "", errors.Join(runErr, closeErr)
+	}
+	w.cfg.Logger.Debug("action finished", "peak_memory", stats.PeakMemory, "oom_kills", stats.OOMKills)
+	if stats.OOMKills == 0 {
+		return result, "", runErr
+	}
+	// The OOM killer kills the whole cgroup, Bubblewrap included, so the
+	// sandbox may have no exit status to report. That is the action's
+	// doing, not a worker error, unless the caller gave up on it.
+	if runErr != nil {
+		if ctx.Err() != nil {
+			return sandbox.Result{}, "", runErr
+		}
+		result = sandbox.Result{ExitCode: 128 + int(unix.SIGKILL)}
+	}
+	if stats.LimitOOMs > 0 {
+		message = fmt.Sprintf("the action exceeded its memory limit of %s and was killed", formatSize(w.cfg.ActionMemory))
+	} else {
+		message = "the action was killed because the memory shared by all running actions ran out"
+	}
+	return result, message, nil
+}
+
+// formatSize writes n bytes in the largest binary unit that divides it,
+// for example "16 GiB".
+func formatSize(n int64) string {
+	for _, unit := range []struct {
+		name string
+		size int64
+	}{{"GiB", 1 << 30}, {"MiB", 1 << 20}, {"KiB", 1 << 10}} {
+		if n%unit.size == 0 {
+			return fmt.Sprintf("%d %s", n/unit.size, unit.name)
+		}
+	}
+	return fmt.Sprintf("%d bytes", n)
 }
 
 func (w *Worker) readCommand(ctx context.Context, action *repb.Action) (*repb.Command, error) {

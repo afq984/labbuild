@@ -34,6 +34,12 @@ type Outcome struct {
 	// TimedOut reports that the action was killed because it ran past its
 	// timeout. Result then holds whatever the action produced until then.
 	TimedOut bool
+
+	// Message is a human-readable note for the client, for example that the
+	// action was killed for using too much memory. It may be empty. A
+	// result with a message is never cached: something outside the action's
+	// inputs shaped it.
+	Message string
 }
 
 // An Executor runs actions. Implementations are safe for concurrent use and
