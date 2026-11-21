@@ -10,3 +10,9 @@ genrule(
     outs = ["second.txt"],
     cmd = "cat $< > $@ && echo 'and second' >> $@",
 )
+
+genrule(
+    name = "third",
+    outs = ["third.txt"],
+    cmd = "echo 'tmp content' > /tmp/third && cat /tmp/third > $@ && echo $$PWD >> $@",
+)

@@ -138,4 +138,55 @@ if ! grep -q 'code=Unauthenticated' "${server_log}"; then
     exit 1
 fi
 
+# Remote execution. The earlier builds did not upload their results, so the
+# action cache is empty and every action has to run on the server.
+remote_flags=(
+    "--remote_executor=grpc://${addr}"
+    "--remote_header=authorization=Bearer ${token}"
+    --remote_upload_local_results=false
+)
+
+# bazel_build <log file> <targets...> builds against the server with remote
+# execution and saves Bazel's output in the log file.
+bazel_build() {
+    local log="$1"
+    shift
+    (cd "${work_dir}" && "${bazel_bin}" --output_user_root="${output_user_root}" build "${remote_flags[@]}" "$@") >"${log}" 2>&1 \
+        || { echo "bazel build failed:" >&2; cat "${log}" >&2; cat "${server_log}" >&2; exit 1; }
+}
+
+expect_in_file() {
+    if ! grep -q -- "$1" "$2"; then
+        echo "expected '$1' in $2:" >&2
+        cat "$2" >&2
+        cat "${server_log}" >&2
+        exit 1
+    fi
+}
+
+remote_log="${tmpdir}/remote.log"
+bazel_build "${remote_log}" //:second //:third
+expect_in_file '3 remote' "${remote_log}"
+grep 'processes:' "${remote_log}"
+
+# The third genrule writes through /tmp and prints its working directory.
+expect_in_file '^hello from first$' "${work_dir}/bazel-bin/second.txt"
+expect_in_file '^and second$' "${work_dir}/bazel-bin/second.txt"
+expect_in_file '^tmp content$' "${work_dir}/bazel-bin/third.txt"
+expect_in_file '^/work$' "${work_dir}/bazel-bin/third.txt"
+
+# After a clean, the results come from the action cache that the executions
+# filled.
+(cd "${work_dir}" && "${bazel_bin}" --output_user_root="${output_user_root}" clean >/dev/null 2>&1)
+cached_log="${tmpdir}/cached.log"
+bazel_build "${cached_log}" //:second //:third
+expect_in_file 'remote cache hit' "${cached_log}"
+grep 'processes:' "${cached_log}"
+if grep -q '[0-9] remote[,.]' "${cached_log}"; then
+    echo "expected no remote executions on the second build:" >&2
+    cat "${cached_log}" >&2
+    exit 1
+fi
+expect_in_file '^/work$' "${work_dir}/bazel-bin/third.txt"
+
 passed=1
