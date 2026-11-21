@@ -21,7 +21,6 @@ import (
 
 	repb "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/afq984/labbuild/internal/cas"
@@ -48,7 +47,7 @@ type Config struct {
 	Jobs int
 
 	// DefaultTimeout applies to actions that do not set a timeout, and
-	// MaxTimeout caps the timeout of the ones that do.
+	// actions that ask for more than MaxTimeout are rejected.
 	DefaultTimeout, MaxTimeout time.Duration
 }
 
@@ -91,6 +90,12 @@ func New(cfg Config) (*Worker, error) {
 // Execute runs one action. It returns an error only if the action could not
 // be run; whatever the action did, including failing, is in the Outcome.
 func (w *Worker) Execute(ctx context.Context, req execution.Request) (execution.Outcome, error) {
+	// Check before queueing: a request that can never run should not wait
+	// for a slot.
+	timeout, err := w.timeout(req.Action)
+	if err != nil {
+		return execution.Outcome{}, err
+	}
 	queued := time.Now()
 	select {
 	case w.slots <- struct{}{}:
@@ -143,7 +148,7 @@ func (w *Worker) Execute(ctx context.Context, req execution.Request) (execution.
 		Dir:     command.GetWorkingDirectory(),
 		Stdout:  build.stdout,
 		Stderr:  build.stderr,
-		Timeout: w.timeout(req.Action),
+		Timeout: timeout,
 	})
 	if err != nil {
 		return execution.Outcome{}, fmt.Errorf("run the action: %w", err)
@@ -169,15 +174,12 @@ func (w *Worker) Execute(ctx context.Context, req execution.Request) (execution.
 func (w *Worker) readCommand(ctx context.Context, action *repb.Action) (*repb.Command, error) {
 	d, err := digest.FromProto(action.GetCommandDigest())
 	if err != nil {
-		return nil, fmt.Errorf("command digest: %w", err)
+		return nil, invalidAction(fmt.Errorf("command digest: %w", err))
 	}
 	command := &repb.Command{}
 	if err := w.readMessage(ctx, d, command); err != nil {
-		var missing *execution.MissingBlobsError
 		if errors.Is(err, cas.ErrNotFound) {
 			return nil, &execution.MissingBlobsError{Digests: []digest.Digest{d}}
-		} else if errors.As(err, &missing) {
-			return nil, err
 		}
 		return nil, fmt.Errorf("read command: %w", err)
 	}
@@ -191,7 +193,7 @@ const maxMessageSize = 64 << 20
 
 func (w *Worker) readMessage(ctx context.Context, d digest.Digest, msg proto.Message) error {
 	if d.Size() > maxMessageSize {
-		return fmt.Errorf("message %v is too large", d)
+		return invalidAction(fmt.Errorf("message %v is too large", d))
 	}
 	r, err := w.cfg.Blobs.Open(ctx, d)
 	if err != nil {
@@ -203,7 +205,7 @@ func (w *Worker) readMessage(ctx context.Context, d digest.Digest, msg proto.Mes
 		return fmt.Errorf("read %v: %w", d, err)
 	}
 	if err := proto.Unmarshal(data, msg); err != nil {
-		return fmt.Errorf("decode %v: %w", d, err)
+		return invalidAction(fmt.Errorf("decode %v: %w", d, err))
 	}
 	return nil
 }
@@ -212,13 +214,13 @@ func (w *Worker) readMessage(ctx context.Context, d digest.Digest, msg proto.Mes
 // action's platform selected, and paths that could leave the build directory.
 func checkCommand(command *repb.Command, action *repb.Action) error {
 	if p := command.GetPlatform(); len(p.GetProperties()) > 0 && !proto.Equal(p, action.GetPlatform()) {
-		return errors.New("the command's platform differs from the action's")
+		return invalidAction(errors.New("the command's platform differs from the action's"))
 	}
 	if len(command.GetArguments()) == 0 {
-		return errors.New("the command has no arguments")
+		return invalidAction(errors.New("the command has no arguments"))
 	}
 	if err := checkRelativePath(command.GetWorkingDirectory(), true); err != nil {
-		return fmt.Errorf("working directory: %w", err)
+		return invalidAction(fmt.Errorf("working directory: %w", err))
 	}
 	return nil
 }
@@ -231,14 +233,27 @@ func environ(command *repb.Command) []string {
 	return env
 }
 
-func (w *Worker) timeout(action *repb.Action) time.Duration {
-	timeout := w.cfg.DefaultTimeout
-	if action.GetTimeout() != nil {
-		if requested := (*durationpb.Duration)(action.GetTimeout()).AsDuration(); requested > 0 {
-			timeout = requested
-		}
+// timeout returns how long the action may run. An action that asks for more
+// than the maximum is rejected instead of capped; the API says: "if the
+// client does specify a timeout that is longer than the server's maximum
+// timeout, the server MUST reject the request."
+func (w *Worker) timeout(action *repb.Action) (time.Duration, error) {
+	requested := action.GetTimeout().AsDuration()
+	switch {
+	case requested < 0:
+		return 0, invalidAction(fmt.Errorf("negative timeout %v", requested))
+	case requested > w.cfg.MaxTimeout:
+		return 0, invalidAction(fmt.Errorf("timeout %v is longer than the maximum of %v", requested, w.cfg.MaxTimeout))
+	case requested == 0:
+		return w.cfg.DefaultTimeout, nil
 	}
-	return min(timeout, w.cfg.MaxTimeout)
+	return requested, nil
+}
+
+// invalidAction marks err as the fault of the action. Use it only for
+// problems that no retry can fix.
+func invalidAction(err error) error {
+	return fmt.Errorf("%w: %w", execution.ErrInvalidAction, err)
 }
 
 // upload stores the contents of f in the CAS, hashing and uploading through

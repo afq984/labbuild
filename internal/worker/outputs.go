@@ -58,7 +58,7 @@ func newOutputSpec(command *repb.Command) (outputSpec, error) {
 		// The empty path, which the legacy fields allow for "everything",
 		// is not supported.
 		if err := checkRelativePath(r.path, false); err != nil {
-			return outputSpec{}, fmt.Errorf("output path: %w", err)
+			return outputSpec{}, invalidAction(fmt.Errorf("output path: %w", err))
 		}
 	}
 	return spec, nil

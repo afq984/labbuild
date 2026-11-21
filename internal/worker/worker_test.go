@@ -119,7 +119,7 @@ func (e *testEnv) execute(command *repb.Command, root *repb.Directory, timeout t
 		CommandDigest:   e.putMessage(command),
 		InputRootDigest: e.putMessage(root),
 	}
-	if timeout > 0 {
+	if timeout != 0 {
 		action.Timeout = durationpb.New(timeout)
 	}
 	return e.worker.Execute(e.t.Context(), execution.Request{
@@ -318,8 +318,8 @@ func TestInvalidPathsAreRejected(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			test.command.Arguments = []string{"/bin/true"}
-			if _, err := e.execute(test.command, nil, 0); err == nil {
-				t.Error("Execute succeeded")
+			if _, err := e.execute(test.command, nil, 0); !errors.Is(err, execution.ErrInvalidAction) {
+				t.Errorf("Execute error = %v, want ErrInvalidAction", err)
 			}
 		})
 	}
@@ -332,8 +332,15 @@ func TestPlatformMismatchIsRejected(t *testing.T) {
 		Arguments: []string{"/bin/true"},
 		Platform:  &repb.Platform{Properties: []*repb.Platform_Property{{Name: "os", Value: "linux"}}},
 	}
-	if _, err := e.execute(command, nil, 0); err == nil {
-		t.Error("Execute succeeded")
+	if _, err := e.execute(command, nil, 0); !errors.Is(err, execution.ErrInvalidAction) {
+		t.Errorf("Execute error = %v, want ErrInvalidAction", err)
+	}
+}
+
+func TestCommandWithoutArgumentsIsRejected(t *testing.T) {
+	e := newEnv(t)
+	if _, err := e.execute(&repb.Command{}, nil, 0); !errors.Is(err, execution.ErrInvalidAction) {
+		t.Errorf("Execute error = %v, want ErrInvalidAction", err)
 	}
 }
 
@@ -374,14 +381,59 @@ func TestInvalidInputsAreRejected(t *testing.T) {
 		{"symlink named .", &repb.Directory{Symlinks: []*repb.SymlinkNode{{Name: ".", Target: "x"}}}},
 		{"absolute symlink", &repb.Directory{Symlinks: []*repb.SymlinkNode{{Name: "l", Target: "/etc/passwd"}}}},
 		{"symlink with NUL", &repb.Directory{Symlinks: []*repb.SymlinkNode{{Name: "l", Target: "a\x00b"}}}},
+		{"empty symlink target", &repb.Directory{Symlinks: []*repb.SymlinkNode{{Name: "l"}}}},
+		{"file digest is bad", &repb.Directory{Files: []*repb.FileNode{{Name: "f", Digest: &repb.Digest{Hash: "xyz"}}}}},
+		{"duplicate files", &repb.Directory{Files: []*repb.FileNode{{Name: "a", Digest: data}, {Name: "a", Digest: data}}}},
+		{"file and directory share a name", &repb.Directory{
+			Files:       []*repb.FileNode{{Name: "a", Digest: data}},
+			Directories: []*repb.DirectoryNode{{Name: "a", Digest: e.putMessage(&repb.Directory{})}},
+		}},
+		{"directory and symlink share a name", &repb.Directory{
+			Directories: []*repb.DirectoryNode{{Name: "a", Digest: e.putMessage(&repb.Directory{})}},
+			Symlinks:    []*repb.SymlinkNode{{Name: "a", Target: "x"}},
+		}},
+		{"duplicate names in a subdirectory", &repb.Directory{Directories: []*repb.DirectoryNode{{
+			Name:   "sub",
+			Digest: e.putMessage(&repb.Directory{Symlinks: []*repb.SymlinkNode{{Name: "a", Target: "x"}, {Name: "a", Target: "y"}}}),
+		}}}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			if _, err := e.execute(&repb.Command{Arguments: []string{"/bin/true"}}, test.root, 0); err == nil {
-				t.Error("Execute succeeded")
+			_, err := e.execute(&repb.Command{Arguments: []string{"/bin/true"}}, test.root, 0)
+			if !errors.Is(err, execution.ErrInvalidAction) {
+				t.Errorf("Execute error = %v, want ErrInvalidAction", err)
 			}
 		})
 	}
 	e.wantBuildRootEmpty()
+}
+
+func TestMalformedMessagesAreRejected(t *testing.T) {
+	e := newEnv(t)
+	garbage := e.putBytes([]byte{0xff, 0xff, 0xff})
+	tooLarge := &repb.Digest{Hash: digest.OfBytes(nil).Hash(), SizeBytes: 1 << 30}
+	command := e.putMessage(&repb.Command{Arguments: []string{"/bin/true"}})
+	root := e.putMessage(&repb.Directory{})
+	for _, test := range []struct {
+		name   string
+		action *repb.Action
+	}{
+		{"undecodable directory", &repb.Action{CommandDigest: command, InputRootDigest: garbage}},
+		{"undecodable command", &repb.Action{CommandDigest: garbage, InputRootDigest: root}},
+		{"directory too large", &repb.Action{CommandDigest: command, InputRootDigest: tooLarge}},
+		{"command too large", &repb.Action{CommandDigest: tooLarge, InputRootDigest: root}},
+		{"bad command digest", &repb.Action{CommandDigest: &repb.Digest{Hash: "xyz"}, InputRootDigest: root}},
+		{"no input root digest", &repb.Action{CommandDigest: command}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := e.worker.Execute(t.Context(), execution.Request{
+				Action:      test.action,
+				Environment: environment.Environment{Name: environment.HostName},
+			})
+			if !errors.Is(err, execution.ErrInvalidAction) {
+				t.Errorf("Execute error = %v, want ErrInvalidAction", err)
+			}
+		})
+	}
 }
 
 func TestActionCannotChangeInputBlobs(t *testing.T) {
@@ -479,6 +531,21 @@ func TestTimeout(t *testing.T) {
 		t.Errorf("output files = %v", outcome.Result.GetOutputFiles())
 	}
 	e.wantBuildRootEmpty()
+}
+
+func TestTimeoutIsChecked(t *testing.T) {
+	e := newEnv(t) // The maximum timeout is a minute.
+	for _, timeout := range []time.Duration{time.Minute + time.Second, -time.Second} {
+		_, err := e.execute(&repb.Command{Arguments: []string{"/bin/true"}}, nil, timeout)
+		if !errors.Is(err, execution.ErrInvalidAction) {
+			t.Errorf("Execute with timeout %v: error = %v, want ErrInvalidAction", timeout, err)
+		}
+	}
+	e.wantBuildRootEmpty()
+	// The maximum itself is fine.
+	if _, err := e.execute(&repb.Command{Arguments: []string{"/bin/true"}}, nil, time.Minute); err != nil {
+		t.Errorf("Execute with the maximum timeout: %v", err)
+	}
 }
 
 func TestFIFOOutputDoesNotBlock(t *testing.T) {
