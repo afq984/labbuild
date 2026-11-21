@@ -38,5 +38,5 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "Usage: labbuild <command> [flags]")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Commands:")
-	fmt.Fprintln(w, "  serve    run the Remote Execution API cache server (plain TCP; TLS is not supported yet)")
+	fmt.Fprintln(w, "  serve    run the Remote Execution API server (plain TCP; TLS is not supported yet)")
 }

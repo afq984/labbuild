@@ -8,7 +8,9 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"os"
 	"path/filepath"
+	"runtime"
 	"time"
 
 	"google.golang.org/grpc"
@@ -19,14 +21,23 @@ import (
 	"github.com/afq984/labbuild/internal/cas"
 	"github.com/afq984/labbuild/internal/environment"
 	"github.com/afq984/labbuild/internal/server"
+	"github.com/afq984/labbuild/internal/worker"
 )
 
-const shutdownTimeout = 5 * time.Second
+const (
+	shutdownTimeout = 5 * time.Second
+
+	// Actions that set no timeout get the default one, and no action may
+	// run longer than the maximum.
+	defaultActionTimeout = 10 * time.Minute
+	maxActionTimeout     = time.Hour
+)
 
 type serveConfig struct {
 	listen    string
 	dataDir   string
 	tokenFile string
+	jobs      int
 	verbose   bool
 }
 
@@ -56,11 +67,12 @@ func parseServeFlags(args []string, stderr io.Writer) (serveConfig, int, bool) {
 	fs.StringVar(&cfg.listen, "listen", "127.0.0.1:8980", "TCP address to listen on (plain TCP; TLS is not supported yet)")
 	fs.StringVar(&cfg.dataDir, "data-dir", "", "directory for the CAS and action cache (required)")
 	fs.StringVar(&cfg.tokenFile, "token-file", "", "file containing the bearer token (required)")
+	fs.IntVar(&cfg.jobs, "jobs", runtime.NumCPU(), "number of actions that may run at once")
 	fs.BoolVar(&cfg.verbose, "verbose", false, "log each RPC at debug level")
 	fs.Usage = func() {
-		fmt.Fprintln(stderr, "Usage: labbuild serve --listen <addr> --data-dir <dir> --token-file <file> [--verbose]")
+		fmt.Fprintln(stderr, "Usage: labbuild serve --listen <addr> --data-dir <dir> --token-file <file> [--jobs <n>] [--verbose]")
 		fmt.Fprintln(stderr)
-		fmt.Fprintln(stderr, "Serves the Remote Execution API cache over plain TCP (TLS is not supported yet).")
+		fmt.Fprintln(stderr, "Serves the Remote Execution API cache and execution over plain TCP (TLS is not supported yet).")
 		fmt.Fprintln(stderr)
 		fmt.Fprintln(stderr, "Flags:")
 		fs.PrintDefaults()
@@ -77,6 +89,11 @@ func parseServeFlags(args []string, stderr io.Writer) (serveConfig, int, bool) {
 		fs.Usage()
 		return serveConfig{}, 2, false
 	}
+	if cfg.jobs < 1 {
+		fmt.Fprintln(stderr, "labbuild serve: --jobs must be at least 1")
+		fs.Usage()
+		return serveConfig{}, 2, false
+	}
 	if cfg.listen == "" || cfg.dataDir == "" || cfg.tokenFile == "" {
 		fmt.Fprintln(stderr, "labbuild serve: --listen, --data-dir, and --token-file must be non-empty")
 		fs.Usage()
@@ -86,7 +103,7 @@ func parseServeFlags(args []string, stderr io.Writer) (serveConfig, int, bool) {
 }
 
 func serve(ctx context.Context, cfg serveConfig, logger *slog.Logger) error {
-	grpcServer, err := newGRPCServer(cfg, logger)
+	grpcServer, err := newGRPCServer(ctx, cfg, logger)
 	if err != nil {
 		return err
 	}
@@ -98,7 +115,8 @@ func serve(ctx context.Context, cfg serveConfig, logger *slog.Logger) error {
 	return serveListener(ctx, lis, grpcServer, cfg.dataDir, logger)
 }
 
-func newGRPCServer(cfg serveConfig, logger *slog.Logger) (*grpc.Server, error) {
+// newGRPCServer builds the server. Executions run until ctx is cancelled.
+func newGRPCServer(ctx context.Context, cfg serveConfig, logger *slog.Logger) (*grpc.Server, error) {
 	token, err := auth.LoadToken(cfg.tokenFile)
 	if err != nil {
 		return nil, err
@@ -112,6 +130,22 @@ func newGRPCServer(cfg serveConfig, logger *slog.Logger) (*grpc.Server, error) {
 		return nil, err
 	}
 
+	hostname, err := os.Hostname()
+	if err != nil {
+		hostname = "labbuild"
+	}
+	executor, err := worker.New(worker.Config{
+		Name:           hostname,
+		Blobs:          blobs,
+		BuildRoot:      filepath.Join(cfg.dataDir, "build"), // Same filesystem as the CAS, for reflinks.
+		Jobs:           cfg.jobs,
+		DefaultTimeout: defaultActionTimeout,
+		MaxTimeout:     maxActionTimeout,
+	})
+	if err != nil {
+		return nil, err
+	}
+
 	opts := append(server.ServerOptions(),
 		grpc.ChainUnaryInterceptor(logUnaryInterceptor(logger), auth.UnaryInterceptor(token)),
 		grpc.ChainStreamInterceptor(logStreamInterceptor(logger), auth.StreamInterceptor(token)),
@@ -121,6 +155,8 @@ func newGRPCServer(cfg serveConfig, logger *slog.Logger) (*grpc.Server, error) {
 		Blobs:        blobs,
 		Results:      results,
 		Environments: environment.NewSet(),
+		Executor:     executor,
+		Lifetime:     ctx,
 	})
 	return grpcServer, nil
 }

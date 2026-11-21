@@ -62,15 +62,17 @@ func TestServeListenerAuthLoggingAndShutdown(t *testing.T) {
 		listen:    "bufnet",
 		dataDir:   dataDir,
 		tokenFile: tokenFile,
+		jobs:      1,
 		verbose:   true,
 	}
-	grpcServer, err := newGRPCServer(cfg, logger)
+	serveCtx, cancelServe := context.WithCancel(t.Context())
+	defer cancelServe()
+	grpcServer, err := newGRPCServer(serveCtx, cfg, logger)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	lis := bufconn.Listen(1 << 20)
-	serveCtx, cancelServe := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() {
 		done <- serveListener(serveCtx, lis, grpcServer, dataDir, logger)
