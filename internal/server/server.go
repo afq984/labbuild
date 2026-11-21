@@ -10,10 +10,12 @@ package server
 import (
 	"context"
 	"log/slog"
+	"time"
 
 	repb "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 	"google.golang.org/genproto/googleapis/bytestream"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/keepalive"
 
 	"github.com/afq984/labbuild/internal/actioncache"
 	"github.com/afq984/labbuild/internal/cas"
@@ -31,14 +33,24 @@ const (
 	messageSizeSlack = 1 << 20
 )
 
-// ServerOptions returns the options a grpc.Server needs so that a batch
-// request at the advertised size limit fits in one gRPC message. gRPC's
-// default limit of 4 MiB would reject it.
+// ServerOptions returns the options a grpc.Server needs: a message size limit
+// that lets a batch request at the advertised size limit fit in one gRPC
+// message (gRPC's default of 4 MiB would reject it), and a keepalive policy
+// that tolerates clients that ping often.
 func ServerOptions() []grpc.ServerOption {
 	const limit = maxBatchTotalSize + messageSizeSlack
 	return []grpc.ServerOption{
 		grpc.MaxRecvMsgSize(limit),
 		grpc.MaxSendMsgSize(limit),
+		// By default gRPC-Go closes a connection whose client pings more
+		// often than every 5 minutes (GOAWAY "too_many_pings"), which
+		// Bazel reports as "UNAVAILABLE: io exception". Bazel users set
+		// --grpc_keepalive_time to keep idle connections alive through
+		// NATs and VPNs, and clients may ping while no call is active.
+		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
+			MinTime:             10 * time.Second,
+			PermitWithoutStream: true,
+		}),
 	}
 }
 
