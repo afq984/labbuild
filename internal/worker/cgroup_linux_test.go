@@ -77,3 +77,10 @@ func TestSharedMemoryLimitKillsAnAction(t *testing.T) {
 		t.Errorf("exit code %d, message %q, want a kill and %q", outcome.Result.GetExitCode(), outcome.Message, want)
 	}
 }
+
+func TestResourceRequestsWithinLimitsRunWithLimits(t *testing.T) {
+	e := limited(t) // 64 MiB per action.
+	if _, err := e.executeWithPlatform("resources:memory", "64", "resources:cpu", "1"); err != nil {
+		t.Fatal(err)
+	}
+}

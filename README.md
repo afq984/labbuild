@@ -48,8 +48,10 @@ bazel build //... \
 ```
 
 Platforms that set the standard `OSFamily` and `ISA` exec properties work:
-labbuild accepts them when the host satisfies them. It rejects any other
-platform property.
+labbuild accepts them when the host satisfies them. It also accepts Bazel's
+`resources:cpu` and `resources:memory` (in MiB) when it can give that much
+(`--jobs` CPUs, `--action-memory` of memory), but each action still runs in
+one slot with the usual limits. It rejects any other platform property.
 
 The connection is not encrypted, so only use this on a network you trust, or
 tunnel it, for example with `ssh -L 8980:localhost:8980 build-host`.

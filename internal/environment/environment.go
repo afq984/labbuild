@@ -4,7 +4,8 @@
 //
 // An action selects its environment through its platform properties, which
 // are part of the action digest. Only the standard OSFamily and ISA
-// properties are accepted, and all of them select the host environment.
+// properties select an environment, and both select the host environment.
+// Bazel's resources:* properties are accepted too, but select nothing.
 //
 // Each environment has a fingerprint that changes whenever its contents
 // change, and action cache entries record the fingerprint they were produced
@@ -75,6 +76,10 @@ func (s *Set) SetHostFingerprint(fingerprint string) {
 //   - ISA, any number of times, each naming an instruction set the host's CPU
 //     supports, such as "x86-avx2".
 //
+// Properties whose names start with "resources:" are requests for resources,
+// as Bazel sends them, not for a different environment. They select nothing,
+// and Resolve leaves checking and honouring them to the executor.
+//
 // Anything else is rejected rather than ignored, because an action that asks
 // for something labbuild does not provide must not run without it. Properties
 // are part of the action digest as the client wrote them, so accepting
@@ -99,7 +104,10 @@ func checkPlatform(props []*repb.Platform_Property) error {
 				return fmt.Errorf("ISA %q is not supported by this host (supported: %s)", p.GetValue(), strings.Join(hostISAs(), ", "))
 			}
 		default:
-			return fmt.Errorf("unsupported platform property %q: labbuild accepts only OSFamily and ISA", p.GetName())
+			if strings.HasPrefix(p.GetName(), "resources:") {
+				continue
+			}
+			return fmt.Errorf("unsupported platform property %q: labbuild accepts only OSFamily, ISA and resources:*", p.GetName())
 		}
 	}
 	switch {

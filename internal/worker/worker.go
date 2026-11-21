@@ -116,6 +116,9 @@ func (w *Worker) Execute(ctx context.Context, req execution.Request) (execution.
 	if err != nil {
 		return execution.Outcome{}, err
 	}
+	if err := w.checkResources(req.Action); err != nil {
+		return execution.Outcome{}, err
+	}
 	queued := time.Now()
 	select {
 	case w.slots <- struct{}{}:

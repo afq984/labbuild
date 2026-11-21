@@ -154,8 +154,22 @@ func TestResolveISA(t *testing.T) {
 
 func TestResolveRejectsOtherProperties(t *testing.T) {
 	_, err := NewSet("host:a").Resolve(platform("OSFamily", runtime.GOOS, "container-image", "docker://x"))
-	want := `unsupported platform property "container-image": labbuild accepts only OSFamily and ISA`
+	want := `unsupported platform property "container-image": labbuild accepts only OSFamily, ISA and resources:*`
 	if err == nil || err.Error() != want {
 		t.Errorf("error = %v, want %q", err, want)
+	}
+}
+
+func TestResolveLeavesResourcesToTheExecutor(t *testing.T) {
+	s := NewSet("host:a")
+	env, err := s.Resolve(platform("resources:memory", "128", "resources:cpu", "1", "resources:other", "x"))
+	checkResolve(t, env, err, "")
+
+	// The prefix does not make other unknown names pass.
+	for _, name := range []string{"resources", "Resources:cpu", "x-resources:cpu"} {
+		_, err := s.Resolve(platform(name, "1"))
+		if err == nil || !strings.Contains(err.Error(), "unsupported platform property") {
+			t.Errorf("Resolve(%q) error = %v, want unsupported property", name, err)
+		}
 	}
 }

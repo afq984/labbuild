@@ -15,6 +15,7 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 
 	"github.com/afq984/labbuild/internal/cas"
+	"github.com/afq984/labbuild/internal/cgroup"
 	"github.com/afq984/labbuild/internal/digest"
 	"github.com/afq984/labbuild/internal/environment"
 	"github.com/afq984/labbuild/internal/execution"
@@ -735,4 +736,70 @@ func TestNewRemovesAbandonedBuildDirectories(t *testing.T) {
 	if entries, _ := os.ReadDir(buildRoot); len(entries) != 0 {
 		t.Errorf("build root holds %d entries", len(entries))
 	}
+}
+
+// executeWithPlatform runs a trivial command in an action with the given
+// platform properties, given as name and value pairs.
+func (e *testEnv) executeWithPlatform(nameValues ...string) (execution.Outcome, error) {
+	e.t.Helper()
+	platform := &repb.Platform{}
+	for i := 0; i < len(nameValues); i += 2 {
+		platform.Properties = append(platform.Properties, &repb.Platform_Property{Name: nameValues[i], Value: nameValues[i+1]})
+	}
+	return e.worker.Execute(e.t.Context(), execution.Request{
+		Action: &repb.Action{
+			CommandDigest:   e.putMessage(&repb.Command{Arguments: []string{"/bin/true"}}),
+			InputRootDigest: e.putMessage(&repb.Directory{}),
+			Platform:        platform,
+		},
+		Environment: environment.Environment{Name: environment.HostName},
+	})
+}
+
+func TestResourceRequestsWithinLimitsRun(t *testing.T) {
+	e := newEnv(t) // Two jobs, no resource limits.
+	// Without limits there is nothing to compare memory with.
+	outcome, err := e.executeWithPlatform("resources:cpu", "2", "resources:memory", "1000000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outcome.Result.GetExitCode() != 0 {
+		t.Errorf("exit code = %d, want 0", outcome.Result.GetExitCode())
+	}
+}
+
+func TestInvalidResourceRequestsAreRejected(t *testing.T) {
+	// Only the request is checked, so the cgroup root is never used.
+	e := newEnv(t, func(cfg *worker.Config) {
+		cfg.Cgroups = &cgroup.Root{}
+		cfg.ActionMemory = 64 << 20
+		cfg.ActionPids = 1000
+	})
+	tests := []struct {
+		name       string
+		properties []string
+		want       string
+	}{
+		{"cpu above jobs", []string{"resources:cpu", "3"}, "--jobs"},
+		{"memory above the limit", []string{"resources:memory", "65"}, "--action-memory"},
+		{"cpu zero", []string{"resources:cpu", "0"}, "not a positive integer"},
+		{"cpu negative", []string{"resources:cpu", "-1"}, "not a positive integer"},
+		{"cpu signed", []string{"resources:cpu", "+1"}, "not a positive integer"},
+		{"cpu fractional", []string{"resources:cpu", "1.5"}, "not a positive integer"},
+		{"memory empty", []string{"resources:memory", ""}, "not a positive integer"},
+		{"memory with unit", []string{"resources:memory", "64MiB"}, "not a positive integer"},
+		{"memory overflow", []string{"resources:memory", "99999999999999999999"}, "not a positive integer"},
+		{"cpu twice", []string{"resources:cpu", "1", "resources:cpu", "1"}, "more than once"},
+		{"memory twice", []string{"resources:memory", "1", "resources:memory", "1"}, "more than once"},
+		{"unknown resource", []string{"resources:gpu", "1"}, "resources:gpu"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := e.executeWithPlatform(tt.properties...)
+			if !errors.Is(err, execution.ErrInvalidAction) || !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("Execute error = %v, want an invalid action mentioning %q", err, tt.want)
+			}
+		})
+	}
+	e.wantBuildRootEmpty()
 }
