@@ -47,6 +47,10 @@ bazel build //... \
   --remote_upload_local_results=false
 ```
 
+Platforms that set the standard `OSFamily` and `ISA` exec properties work:
+labbuild accepts them when the host satisfies them. It rejects any other
+platform property.
+
 The connection is not encrypted, so only use this on a network you trust, or
 tunnel it, for example with `ssh -L 8980:localhost:8980 build-host`.
 

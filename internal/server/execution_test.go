@@ -183,7 +183,9 @@ func TestExecute(t *testing.T) {
 	exec.fn = func(ctx context.Context, req execution.Request) (execution.Outcome, error) {
 		return execution.Outcome{Result: &repb.ActionResult{StdoutDigest: env.put(t, stdout).Proto()}}, nil
 	}
-	action := env.newAction(t, "run")
+	action := env.newAction(t, "run", func(a *repb.Action) {
+		a.Platform = &repb.Platform{Properties: []*repb.Platform_Property{{Name: "OSFamily", Value: "linux"}}}
+	})
 
 	ops, err := env.execute(t, action)
 	if err != nil {
@@ -543,7 +545,7 @@ func TestExecuteRejectsBadRequests(t *testing.T) {
 	env := newTestEnv(t, withExecutor(exec))
 	good := env.newAction(t, "good")
 	unknownPlatform := env.newAction(t, "platform", func(a *repb.Action) {
-		a.Platform = &repb.Platform{Properties: []*repb.Platform_Property{{Name: "OSFamily", Value: "Linux"}}}
+		a.Platform = &repb.Platform{Properties: []*repb.Platform_Property{{Name: "container-image", Value: "docker://x"}}}
 	})
 	notAnAction := env.put(t, []byte{0xff, 0xff, 0xff})
 	noCommand := env.putMessage(t, &repb.Action{})

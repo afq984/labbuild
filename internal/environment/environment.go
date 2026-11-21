@@ -3,15 +3,22 @@
 // filesystem the action runs on.
 //
 // An action selects its environment through its platform properties, which
-// are part of the action digest. Each environment has a fingerprint that
-// changes whenever its contents change, and action cache entries record the
-// fingerprint they were produced under (rule 3 in
-// docs/design/cache-integrity.md).
+// are part of the action digest. Only the standard OSFamily and ISA
+// properties are accepted, and all of them select the host environment.
+//
+// Each environment has a fingerprint that changes whenever its contents
+// change, and action cache entries record the fingerprint they were produced
+// under (rule 3 in docs/design/cache-integrity.md).
 package environment
 
 import (
 	"fmt"
+	"runtime"
+	"slices"
+	"strings"
 	"sync"
+
+	"golang.org/x/sys/cpu"
 
 	repb "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 )
@@ -56,17 +63,88 @@ func (s *Set) SetHostFingerprint(fingerprint string) {
 	s.host.Fingerprint = fingerprint
 }
 
-// Resolve returns the environment that platform selects. For now only the
-// empty platform is accepted, and it selects the host environment. Unknown
-// platform properties are rejected rather than ignored, because an action
-// that asks for something labbuild does not provide must not run without it.
+// Resolve returns the environment that platform selects. The host runs every
+// action, so every accepted platform selects the host environment; Resolve
+// only checks that the host satisfies what the platform asks for.
+//
+// Two standard properties are accepted (see platform.md in the Remote
+// Execution API):
+//
+//   - OSFamily, at most once, naming the host's operating system. The
+//     comparison ignores case because clients commonly write "Linux".
+//   - ISA, any number of times, each naming an instruction set the host's CPU
+//     supports, such as "x86-avx2".
+//
+// Anything else is rejected rather than ignored, because an action that asks
+// for something labbuild does not provide must not run without it. Properties
+// are part of the action digest as the client wrote them, so accepting
+// different spellings cannot merge cache entries.
 func (s *Set) Resolve(platform *repb.Platform) (Environment, error) {
-	if props := platform.GetProperties(); len(props) > 0 {
-		return Environment{}, fmt.Errorf("unsupported platform property %q: labbuild does not support platform properties yet", props[0].GetName())
+	if err := checkPlatform(platform.GetProperties()); err != nil {
+		return Environment{}, err
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.host, nil
+}
+
+func checkPlatform(props []*repb.Platform_Property) error {
+	var osFamily []string
+	for _, p := range props {
+		switch p.GetName() {
+		case "OSFamily":
+			osFamily = append(osFamily, p.GetValue())
+		case "ISA":
+			if !slices.Contains(hostISAs(), p.GetValue()) {
+				return fmt.Errorf("ISA %q is not supported by this host (supported: %s)", p.GetValue(), strings.Join(hostISAs(), ", "))
+			}
+		default:
+			return fmt.Errorf("unsupported platform property %q: labbuild accepts only OSFamily and ISA", p.GetName())
+		}
+	}
+	switch {
+	case len(osFamily) > 1:
+		return fmt.Errorf("platform has %d OSFamily properties, want at most one", len(osFamily))
+	case len(osFamily) == 1 && !strings.EqualFold(osFamily[0], runtime.GOOS):
+		return fmt.Errorf("OSFamily %q does not match this host (%s)", osFamily[0], runtime.GOOS)
+	}
+	return nil
+}
+
+// An isa is an instruction set name from the standard ISA property and
+// whether the host supports it.
+type isa struct {
+	name      string
+	supported bool
+}
+
+// hostISAs returns the ISA values the host supports. Only the host's own
+// architecture has any.
+func hostISAs() []string {
+	var all []isa
+	switch runtime.GOARCH {
+	case "amd64":
+		all = []isa{
+			{"x86-64", true},
+			{"x86-avx", cpu.X86.HasAVX},
+			{"x86-avx2", cpu.X86.HasAVX2},
+			{"x86-avx-512", cpu.X86.HasAVX512F},
+		}
+	case "arm64":
+		all = []isa{
+			{"arm-a64", true},
+			{"armv8", true},
+			{"arm-neon", cpu.ARM64.HasASIMD},
+			{"arm-sve", cpu.ARM64.HasSVE},
+		}
+	}
+	var names []string
+	for _, i := range all {
+		if i.supported {
+			names = append(names, i.name)
+		}
+	}
+	return names
 }
 
 // Fingerprint returns the current fingerprint of the environment with the
