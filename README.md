@@ -20,7 +20,8 @@ Early development. A single host can serve as a remote cache and remote
 executor for Bazel, but there is no TLS and there are no resource limits yet.
 Actions run against the host's own `/usr`, so the host needs the tools that
 the build's toolchains expect. Toolchains that Bazel downloads work anywhere.
-The action cache starts empty each time the server starts.
+Cached results stay valid across restarts and until the host's system
+directories change, for example through a package update.
 
 ## Usage
 

@@ -48,35 +48,42 @@ token="e2e-test-token-$$"
 token_file="${tmpdir}/token"
 (umask 077 && printf '%s\n' "${token}" > "${token_file}")
 
-"${labbuild_bin}" serve \
-    --listen 127.0.0.1:0 \
-    --data-dir "${data_dir}" \
-    --token-file "${token_file}" \
-    --verbose \
-    >"${server_log}" 2>&1 &
-server_pid=$!
+# start_server starts labbuild serve on the data directory, waits until it
+# listens, and sets server_pid and addr. The log is truncated, so tests of a
+# server only see what that server logged.
+start_server() {
+    "${labbuild_bin}" serve \
+        --listen 127.0.0.1:0 \
+        --data-dir "${data_dir}" \
+        --token-file "${token_file}" \
+        --verbose \
+        >"${server_log}" 2>&1 &
+    server_pid=$!
 
-addr=""
-for ((i = 0; i < 100; i++)); do
-    if ! kill -0 "${server_pid}" 2>/dev/null; then
-        echo "labbuild serve exited unexpectedly:" >&2
+    addr=""
+    for ((i = 0; i < 600; i++)); do
+        if ! kill -0 "${server_pid}" 2>/dev/null; then
+            echo "labbuild serve exited unexpectedly:" >&2
+            cat "${server_log}" >&2
+            exit 1
+        fi
+        if line="$(grep -m1 'msg=listening' "${server_log}" 2>/dev/null)"; then
+            if [[ "${line}" =~ addr=([^[:space:]]+) ]]; then
+                addr="${BASH_REMATCH[1]}"
+                break
+            fi
+        fi
+        sleep 0.05
+    done
+
+    if [[ -z "${addr}" ]]; then
+        echo "timed out waiting for labbuild serve to listen:" >&2
         cat "${server_log}" >&2
         exit 1
     fi
-    if line="$(grep -m1 'msg=listening' "${server_log}" 2>/dev/null)"; then
-        if [[ "${line}" =~ addr=([^[:space:]]+) ]]; then
-            addr="${BASH_REMATCH[1]}"
-            break
-        fi
-    fi
-    sleep 0.05
-done
+}
 
-if [[ -z "${addr}" ]]; then
-    echo "timed out waiting for labbuild serve to listen:" >&2
-    cat "${server_log}" >&2
-    exit 1
-fi
+start_server
 
 cp -R "${script_dir}/workspace" "${work_dir}"
 bazel_started=1
@@ -188,5 +195,26 @@ if grep -q '[0-9] remote[,.]' "${cached_log}"; then
     exit 1
 fi
 expect_in_file '^/work$' "${work_dir}/bazel-bin/third.txt"
+
+# The host fingerprint depends on the host, not on the server process: after a
+# restart on the same data directory, the cached results are still valid.
+kill -TERM "${server_pid}"
+wait "${server_pid}" || true
+server_pid=""
+start_server
+remote_flags=(
+    "--remote_executor=grpc://${addr}"
+    "--remote_header=authorization=Bearer ${token}"
+    --remote_upload_local_results=false
+)
+(cd "${work_dir}" && "${bazel_bin}" --output_user_root="${output_user_root}" clean >/dev/null 2>&1)
+restart_log="${tmpdir}/restart.log"
+bazel_build "${restart_log}" //:second //:third
+expect_in_file 'remote cache hit' "${restart_log}"
+if grep -q '[0-9] remote[,.]' "${restart_log}"; then
+    echo "expected no remote executions after restarting the server:" >&2
+    cat "${restart_log}" >&2
+    exit 1
+fi
 
 passed=1

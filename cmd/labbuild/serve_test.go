@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log/slog"
 	"net"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	repb "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 	"google.golang.org/grpc"
@@ -18,6 +20,8 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
+
+	"github.com/afq984/labbuild/internal/environment"
 )
 
 func TestSubcommandDispatch(t *testing.T) {
@@ -148,4 +152,45 @@ func (b *syncBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.buf.String()
+}
+
+func TestWatchHostFingerprint(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	environments := environment.NewSet("host:a")
+	current := func() string {
+		fp, _ := environments.Fingerprint(environment.HostName)
+		return fp
+	}
+
+	// Each call checks what the previous one led to, so no waiting is needed.
+	calls := 0
+	fingerprint := func(context.Context) (string, error) {
+		calls++
+		switch calls {
+		case 1:
+			return "", errors.New("cannot read the host")
+		case 2:
+			if got := current(); got != "host:a" {
+				t.Errorf("after a failure the fingerprint is %q, want host:a", got)
+			}
+			return "host:b", nil
+		default:
+			if got := current(); got != "host:b" {
+				t.Errorf("after a change the fingerprint is %q, want host:b", got)
+			}
+			cancel()
+			return "host:b", nil
+		}
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		watchHostFingerprint(ctx, environments, time.Millisecond, fingerprint, slog.New(slog.DiscardHandler))
+	}()
+	<-done
+	if calls != 3 {
+		t.Errorf("fingerprinted %d times, want 3", calls)
+	}
 }

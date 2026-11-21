@@ -71,6 +71,15 @@ but is not part of the action must be accounted for by labbuild.
   lookup whose environment now has a different fingerprint is a cache miss.
 - Environments are referenced by content digest, never by a mutable name such
   as a container image tag.
+- The host environment, which runs actions on the host's own `/usr`, `/bin`,
+  `/lib`, `/lib64` and `/etc`, has no content digest. Its fingerprint is a hash
+  of the metadata of everything below those directories (type, permissions,
+  size, modification and change time, symlink targets), plus the sandbox
+  version, Bubblewrap's version, the OS, architecture and kernel release. The
+  change time cannot be set by unprivileged programs, so any change to a file
+  alters it. labbuild computes the fingerprint at startup and every five
+  minutes, so it survives restarts but follows a package update. A result is
+  cached only if the fingerprint is unchanged since its execution started.
 
 ### 4. Actions are isolated from each other and from the worker
 
@@ -125,5 +134,9 @@ keep the promise intact without hosts having to trust each other:
 - **Nondeterministic actions.** If an action can produce different outputs from
   the same inputs, whichever result was produced first is cached. Executing with
   `skip_cache_lookup` replaces it with a fresh result.
+- **Host updates.** The host fingerprint is refreshed periodically, so an
+  update that lands between two checks can be attributed to the old
+  fingerprint until the next check. Stop labbuild while updating the host, or
+  restart it right after.
 - **GPUs** are shared hardware. The GPU driver is host state; it is covered by
   the environment fingerprint, but GPU computations are often nondeterministic.

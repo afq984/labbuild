@@ -31,6 +31,11 @@ const (
 	// run longer than the maximum.
 	defaultActionTimeout = 10 * time.Minute
 	maxActionTimeout     = time.Hour
+
+	// hostFingerprintInterval is how often the host is fingerprinted again.
+	// The walk takes seconds, so this keeps its cost negligible, while a
+	// host update is noticed within minutes.
+	hostFingerprintInterval = 5 * time.Minute
 )
 
 type serveConfig struct {
@@ -146,10 +151,14 @@ func newGRPCServer(ctx context.Context, cfg serveConfig, logger *slog.Logger) (*
 		return nil, err
 	}
 
+	start := time.Now()
 	hostFingerprint, err := environment.HostFingerprint(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("fingerprint the host: %w", err)
 	}
+	logger.Info("fingerprinted the host", "fingerprint", hostFingerprint, "duration", time.Since(start))
+	environments := environment.NewSet(hostFingerprint)
+	go watchHostFingerprint(ctx, environments, hostFingerprintInterval, environment.HostFingerprint, logger)
 
 	opts := append(server.ServerOptions(),
 		grpc.ChainUnaryInterceptor(logUnaryInterceptor(logger), auth.UnaryInterceptor(token)),
@@ -159,11 +168,40 @@ func newGRPCServer(ctx context.Context, cfg serveConfig, logger *slog.Logger) (*
 	server.Register(grpcServer, server.Config{
 		Blobs:        blobs,
 		Results:      results,
-		Environments: environment.NewSet(hostFingerprint),
+		Environments: environments,
 		Executor:     executor,
 		Lifetime:     ctx,
 	})
 	return grpcServer, nil
+}
+
+// watchHostFingerprint recomputes the host's fingerprint every interval until
+// ctx is cancelled, and updates environments when it changed. A failed
+// recomputation keeps the previous fingerprint; the next one tries again.
+func watchHostFingerprint(ctx context.Context, environments *environment.Set, interval time.Duration,
+	fingerprint func(context.Context) (string, error), logger *slog.Logger) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		start := time.Now()
+		next, err := fingerprint(ctx)
+		if err != nil {
+			if ctx.Err() == nil {
+				logger.Error("cannot fingerprint the host; keeping the previous fingerprint", "err", err)
+			}
+			continue
+		}
+		previous, _ := environments.Fingerprint(environment.HostName)
+		if next != previous {
+			environments.SetHostFingerprint(next)
+			logger.Info("the host changed", "fingerprint", next, "previous", previous, "duration", time.Since(start))
+		}
+	}
 }
 
 func serveListener(ctx context.Context, lis net.Listener, grpcServer *grpc.Server, dataDir string, logger *slog.Logger) error {
