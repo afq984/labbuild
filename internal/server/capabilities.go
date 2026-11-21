@@ -10,9 +10,12 @@ import (
 // capabilitiesServer implements the Capabilities service.
 type capabilitiesServer struct {
 	repb.UnimplementedCapabilitiesServer
+
+	// execEnabled is whether an Execution service is registered.
+	execEnabled bool
 }
 
-func (*capabilitiesServer) GetCapabilities(ctx context.Context, req *repb.GetCapabilitiesRequest) (*repb.ServerCapabilities, error) {
+func (s *capabilitiesServer) GetCapabilities(ctx context.Context, req *repb.GetCapabilitiesRequest) (*repb.ServerCapabilities, error) {
 	if err := checkInstanceName(req.GetInstanceName()); err != nil {
 		return nil, err
 	}
@@ -24,11 +27,10 @@ func (*capabilitiesServer) GetCapabilities(ctx context.Context, req *repb.GetCap
 			MaxBatchTotalSizeBytes:        maxBatchTotalSize,
 			SymlinkAbsolutePathStrategy:   repb.SymlinkAbsolutePathStrategy_DISALLOWED,
 		},
-		// Execution is not implemented yet.
 		ExecutionCapabilities: &repb.ExecutionCapabilities{
 			DigestFunction:  repb.DigestFunction_SHA256,
 			DigestFunctions: []repb.DigestFunction_Value{repb.DigestFunction_SHA256},
-			ExecEnabled:     false,
+			ExecEnabled:     s.execEnabled,
 		},
 		LowApiVersion:  &semver.SemVer{Major: 2, Minor: 0},
 		HighApiVersion: &semver.SemVer{Major: 2, Minor: 13},
