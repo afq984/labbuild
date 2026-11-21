@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"net"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/afq984/labbuild/internal/actioncache"
 	"github.com/afq984/labbuild/internal/cas"
@@ -36,7 +38,7 @@ func newTestEnv(t *testing.T) *testEnv {
 
 	lis := bufconn.Listen(1 << 20)
 	srv := grpc.NewServer(ServerOptions()...)
-	Register(srv)
+	Register(srv, env.blobs)
 	go srv.Serve(lis)
 	t.Cleanup(srv.Stop)
 
@@ -61,7 +63,7 @@ func newTestEnv(t *testing.T) *testEnv {
 func (e *testEnv) put(t *testing.T, data []byte) digest.Digest {
 	t.Helper()
 	d := digest.OfBytes(data)
-	if err := e.blobs.Put(t.Context(), d, bytesReader(data)); err != nil {
+	if err := e.blobs.Put(t.Context(), d, bytes.NewReader(data)); err != nil {
 		t.Fatal(err)
 	}
 	return d
@@ -73,4 +75,15 @@ func wantCode(t *testing.T, err error, want codes.Code) {
 	if got := status.Code(err); got != want {
 		t.Fatalf("error = %v (code %v), want code %v", err, got, want)
 	}
+}
+
+// putMessage stores the serialized form of m in the CAS and returns its
+// digest.
+func (e *testEnv) putMessage(t *testing.T, m proto.Message) digest.Digest {
+	t.Helper()
+	b, err := proto.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e.put(t, b)
 }
