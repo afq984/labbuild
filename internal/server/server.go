@@ -10,6 +10,8 @@ package server
 import (
 	repb "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 	"google.golang.org/grpc"
+
+	"github.com/afq984/labbuild/internal/cas"
 )
 
 const (
@@ -33,7 +35,8 @@ func ServerOptions() []grpc.ServerOption {
 	}
 }
 
-// Register registers the services on s.
-func Register(s *grpc.Server) {
+// Register registers the services on s, backed by the given CAS.
+func Register(s *grpc.Server, blobs cas.Store) {
 	repb.RegisterCapabilitiesServer(s, &capabilitiesServer{})
+	repb.RegisterContentAddressableStorageServer(s, &casServer{blobs: blobs})
 }

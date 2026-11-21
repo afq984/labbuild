@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	repb "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
+	rpcstatus "google.golang.org/genproto/googleapis/rpc/status"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -62,4 +63,18 @@ func storeError(err error) error {
 		return status.FromContextError(err).Err()
 	}
 	return status.Error(codes.Internal, err.Error())
+}
+
+// storeErrorOrNil is storeError that also accepts nil.
+func storeErrorOrNil(err error) error {
+	if err == nil {
+		return nil
+	}
+	return storeError(err)
+}
+
+// statusProto converts err, nil or a gRPC status error, into the status of
+// one entry of a batch response.
+func statusProto(err error) *rpcstatus.Status {
+	return status.Convert(err).Proto()
 }
