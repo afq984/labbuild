@@ -18,13 +18,15 @@ import (
 	"github.com/afq984/labbuild/internal/actioncache"
 	"github.com/afq984/labbuild/internal/cas"
 	"github.com/afq984/labbuild/internal/digest"
+	"github.com/afq984/labbuild/internal/environment"
 )
 
 // testEnv is a server on an in-memory connection, with clients for each
 // service and direct access to the stores behind it.
 type testEnv struct {
-	blobs   *cas.MemoryStore
-	results *actioncache.MemoryStore
+	blobs        *cas.MemoryStore
+	results      *actioncache.MemoryStore
+	environments *environment.Set
 
 	capabilities repb.CapabilitiesClient
 	cas          repb.ContentAddressableStorageClient
@@ -34,11 +36,15 @@ type testEnv struct {
 
 func newTestEnv(t *testing.T) *testEnv {
 	t.Helper()
-	env := &testEnv{blobs: cas.NewMemoryStore(), results: actioncache.NewMemoryStore()}
+	env := &testEnv{
+		blobs:        cas.NewMemoryStore(),
+		results:      actioncache.NewMemoryStore(),
+		environments: environment.NewSet(),
+	}
 
 	lis := bufconn.Listen(1 << 20)
 	srv := grpc.NewServer(ServerOptions()...)
-	Register(srv, env.blobs, env.results)
+	Register(srv, Config{Blobs: env.blobs, Results: env.results, Environments: env.environments})
 	go srv.Serve(lis)
 	t.Cleanup(srv.Stop)
 

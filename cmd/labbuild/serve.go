@@ -17,6 +17,7 @@ import (
 	"github.com/afq984/labbuild/internal/actioncache"
 	"github.com/afq984/labbuild/internal/auth"
 	"github.com/afq984/labbuild/internal/cas"
+	"github.com/afq984/labbuild/internal/environment"
 	"github.com/afq984/labbuild/internal/server"
 )
 
@@ -116,7 +117,11 @@ func newGRPCServer(cfg serveConfig, logger *slog.Logger) (*grpc.Server, error) {
 		grpc.ChainStreamInterceptor(logStreamInterceptor(logger), auth.StreamInterceptor(token)),
 	)
 	grpcServer := grpc.NewServer(opts...)
-	server.Register(grpcServer, blobs, results)
+	server.Register(grpcServer, server.Config{
+		Blobs:        blobs,
+		Results:      results,
+		Environments: environment.NewSet(),
+	})
 	return grpcServer, nil
 }
 
