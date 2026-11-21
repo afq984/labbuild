@@ -182,6 +182,57 @@ func writeVerifiedBlob(dst io.Writer, d digest.Digest, src io.Reader) error {
 	}
 }
 
+// Clone creates a separate file at dst, using a reflink when available.
+// The destination must not already exist. Its mode is 0555 if executable and
+// 0444 otherwise.
+func (s *DiskStore) Clone(ctx context.Context, d digest.Digest, dst string, executable bool) error {
+	return s.clone(ctx, d, dst, executable, reflink)
+}
+
+func (s *DiskStore) clone(ctx context.Context, d digest.Digest, dst string, executable bool, cloneFile func(dst, src *os.File) error) (err error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var src *os.File
+	if d != digest.Empty {
+		src, err = s.openBlob(d)
+		if err != nil {
+			return err
+		}
+		defer src.Close()
+	}
+	f, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return fmt.Errorf("create clone of blob %v: %w", d, err)
+	}
+	defer func() {
+		f.Close()
+		if err != nil {
+			os.Remove(dst)
+		}
+	}()
+	if src != nil {
+		if err := cloneFile(f, src); errors.Is(err, errors.ErrUnsupported) {
+			if _, err := io.Copy(f, contextReader{ctx, src}); err != nil {
+				return fmt.Errorf("copy blob %v to %q: %w", d, dst, err)
+			}
+		} else if err != nil {
+			return fmt.Errorf("reflink blob %v to %q: %w", d, dst, err)
+		}
+	}
+	mode := fs.FileMode(0o444)
+	if executable {
+		mode = 0o555
+	}
+	if err := f.Chmod(mode); err != nil {
+		return fmt.Errorf("set mode of clone %q: %w", dst, err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close clone %q: %w", dst, err)
+	}
+	return ctx.Err()
+}
+
 type contextReader struct {
 	ctx context.Context
 	r   io.Reader

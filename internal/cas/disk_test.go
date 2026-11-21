@@ -141,6 +141,77 @@ func TestDiskStoreEmpty(t *testing.T) {
 		t.Fatalf("stat empty blob = %v, want ErrNotExist", err)
 	}
 	checkNoDiskUploads(t, dir)
+	dst := filepath.Join(t.TempDir(), "empty")
+	if err := s.Clone(ctx, digest.Empty, dst, true); err != nil {
+		t.Fatal(err)
+	}
+	checkFileMode(t, dst, 0o555)
+	if b, err := os.ReadFile(dst); err != nil || len(b) != 0 {
+		t.Fatalf("empty clone = %q, %v, want empty file", b, err)
+	}
+}
+
+func TestDiskStoreClone(t *testing.T) {
+	s, _ := newTestDiskStore(t)
+	d := digest.OfBytes([]byte("hello"))
+	dst := filepath.Join(t.TempDir(), "input")
+	ctx := t.Context()
+	if err := s.Clone(ctx, d, dst, true); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Clone missing blob = %v, want ErrNotFound", err)
+	}
+	if err := s.Put(ctx, d, strings.NewReader("hello")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Clone(ctx, d, dst, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Clone(ctx, d, dst, false); !errors.Is(err, fs.ErrExist) {
+		t.Fatalf("Clone over existing file = %v, want ErrExist", err)
+	}
+	checkIndependentClone(t, s, d, dst, 0o555, "hello")
+}
+
+func TestDiskStoreCloneFallback(t *testing.T) {
+	s, _ := newTestDiskStore(t)
+	ctx := t.Context()
+	d := digest.OfBytes([]byte("hello"))
+	if err := s.Put(ctx, d, strings.NewReader("hello")); err != nil {
+		t.Fatal(err)
+	}
+	dst := filepath.Join(t.TempDir(), "input")
+	if err := s.clone(ctx, d, dst, false, func(_, _ *os.File) error {
+		return errors.ErrUnsupported
+	}); err != nil {
+		t.Fatal(err)
+	}
+	checkIndependentClone(t, s, d, dst, 0o444, "hello")
+}
+
+func TestDiskStoreCloneReflink(t *testing.T) {
+	s, dir := newTestDiskStore(t)
+	ctx := t.Context()
+	content := strings.Repeat("hello", 4096)
+	d := digest.OfBytes([]byte(content))
+	if err := s.Put(ctx, d, strings.NewReader(content)); err != nil {
+		t.Fatal(err)
+	}
+	dst := filepath.Join(dir, "input")
+	attempted := false
+	var reflinkErr error
+	if err := s.clone(ctx, d, dst, false, func(dst, src *os.File) error {
+		attempted = true
+		reflinkErr = reflink(dst, src)
+		return reflinkErr
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !attempted {
+		t.Fatal("Clone did not attempt a reflink")
+	}
+	if errors.Is(reflinkErr, errors.ErrUnsupported) {
+		t.Skip("temporary filesystem does not support reflinks")
+	}
+	checkIndependentClone(t, s, d, dst, 0o444, content)
 }
 
 func newTestDiskStore(t *testing.T) (*DiskStore, string) {
@@ -193,4 +264,25 @@ func checkFileMode(t *testing.T, path string, want fs.FileMode) {
 	if info.Mode() != want {
 		t.Fatalf("mode of %q = %v, want %v", path, info.Mode(), want)
 	}
+}
+
+func checkIndependentClone(t *testing.T, s *DiskStore, d digest.Digest, dst string, mode fs.FileMode, content string) {
+	t.Helper()
+	checkFileMode(t, dst, mode)
+	if b, err := os.ReadFile(dst); err != nil || string(b) != content {
+		t.Fatalf("read clone: got %d bytes, err %v, want %d matching bytes", len(b), err, len(content))
+	}
+	if err := os.Chmod(dst, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(dst, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, writeErr := f.WriteString("X")
+	if err := errors.Join(writeErr, f.Close()); err != nil {
+		t.Fatal(err)
+	}
+	checkDiskBlob(t, s, d, content)
+	checkFileMode(t, s.blobPath(d), 0o444)
 }
