@@ -1,0 +1,76 @@
+package server
+
+import (
+	"context"
+	"net"
+	"testing"
+
+	repb "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
+	"google.golang.org/genproto/googleapis/bytestream"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
+
+	"github.com/afq984/labbuild/internal/actioncache"
+	"github.com/afq984/labbuild/internal/cas"
+	"github.com/afq984/labbuild/internal/digest"
+)
+
+// testEnv is a server on an in-memory connection, with clients for each
+// service and direct access to the stores behind it.
+type testEnv struct {
+	blobs   *cas.MemoryStore
+	results *actioncache.MemoryStore
+
+	capabilities repb.CapabilitiesClient
+	cas          repb.ContentAddressableStorageClient
+	actionCache  repb.ActionCacheClient
+	byteStream   bytestream.ByteStreamClient
+}
+
+func newTestEnv(t *testing.T) *testEnv {
+	t.Helper()
+	env := &testEnv{blobs: cas.NewMemoryStore(), results: actioncache.NewMemoryStore()}
+
+	lis := bufconn.Listen(1 << 20)
+	srv := grpc.NewServer(ServerOptions()...)
+	Register(srv)
+	go srv.Serve(lis)
+	t.Cleanup(srv.Stop)
+
+	conn, err := grpc.NewClient("passthrough:///bufnet",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(maxBatchTotalSize+messageSizeSlack)),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+
+	env.capabilities = repb.NewCapabilitiesClient(conn)
+	env.cas = repb.NewContentAddressableStorageClient(conn)
+	env.actionCache = repb.NewActionCacheClient(conn)
+	env.byteStream = bytestream.NewByteStreamClient(conn)
+	return env
+}
+
+// put stores data in the CAS and returns its digest.
+func (e *testEnv) put(t *testing.T, data []byte) digest.Digest {
+	t.Helper()
+	d := digest.OfBytes(data)
+	if err := e.blobs.Put(t.Context(), d, bytesReader(data)); err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+// wantCode fails the test unless err is a gRPC error with the given code.
+func wantCode(t *testing.T, err error, want codes.Code) {
+	t.Helper()
+	if got := status.Code(err); got != want {
+		t.Fatalf("error = %v (code %v), want code %v", err, got, want)
+	}
+}
