@@ -75,11 +75,13 @@ but is not part of the action must be accounted for by labbuild.
   `/lib`, `/lib64` and `/etc`, has no content digest. Its fingerprint is a hash
   of the metadata of everything below those directories (type, permissions,
   size, modification and change time, symlink targets), plus the sandbox
-  version, Bubblewrap's version, the OS, architecture and kernel release. The
-  change time cannot be set by unprivileged programs, so any change to a file
-  alters it. labbuild computes the fingerprint at startup and every five
-  minutes, so it survives restarts but follows a package update. A result is
-  cached only if the fingerprint is unchanged since its execution started.
+  version, Bubblewrap's version, the OS, architecture, kernel release and CPU
+  (vendor, model, stepping and feature flags, because compilers can emit code
+  for the CPU they run on). The change time cannot be set by unprivileged
+  programs, so any change to a file alters it. labbuild computes the
+  fingerprint at startup and every five minutes, so it survives restarts but
+  follows a package update. A result is cached only if the fingerprint is
+  unchanged since its execution started.
 
 ### 4. Actions are isolated from each other and from the worker
 

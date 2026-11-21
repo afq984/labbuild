@@ -160,3 +160,55 @@ func TestHostFingerprint(t *testing.T) {
 		t.Errorf("fingerprint = %q, want host: and 64 hex digits", fp)
 	}
 }
+
+func TestCPUIdentity(t *testing.T) {
+	tests := []struct {
+		name, cpuinfo, want string
+	}{
+		{
+			name: "x86",
+			cpuinfo: `processor	: 0
+vendor_id	: ExampleVendor
+cpu family	: 6
+model		: 99
+model name	: Example CPU @ 1.00GHz
+stepping	: 3
+microcode	: 0x1234
+cpu MHz		: 1234.567
+cache size	: 1024 KB
+flags		: fpu sse2 avx2
+bogomips	: 2000.00
+
+processor	: 1
+vendor_id	: OtherVendor
+cpu family	: 7
+`,
+			want: "vendor_id: ExampleVendor\ncpu family: 6\nmodel: 99\nmodel name: Example CPU @ 1.00GHz\nstepping: 3\nflags: fpu sse2 avx2\n",
+		},
+		{
+			name: "arm64",
+			cpuinfo: `processor	: 0
+BogoMIPS	: 50.00
+Features	: fp asimd evtstrm
+CPU implementer	: 0x41
+CPU architecture: 8
+CPU variant	: 0x3
+CPU part	: 0xd0c
+CPU revision	: 1
+
+processor	: 1
+CPU part	: 0xd05
+`,
+			want: "CPU implementer: 0x41\nCPU architecture: 8\nCPU variant: 0x3\nCPU part: 0xd0c\nCPU revision: 1\nFeatures: fp asimd evtstrm\n",
+		},
+		{name: "no fields", cpuinfo: "processor\t: 0\nbogomips\t: 1\n", want: ""},
+		{name: "empty", cpuinfo: "", want: ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := cpuIdentity(tt.cpuinfo); got != tt.want {
+				t.Errorf("cpuIdentity = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
