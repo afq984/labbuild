@@ -71,10 +71,11 @@ func TestServeListenerAuthLoggingAndShutdown(t *testing.T) {
 	}
 	serveCtx, cancelServe := context.WithCancel(t.Context())
 	defer cancelServe()
-	grpcServer, err := newGRPCServer(serveCtx, cfg, logger)
+	grpcServer, closeUploads, err := newGRPCServer(serveCtx, cfg, logger)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer closeUploads()
 
 	lis := bufconn.Listen(1 << 20)
 	done := make(chan error, 1)

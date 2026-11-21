@@ -125,10 +125,11 @@ func parseServeFlags(args []string, stderr io.Writer) (serveConfig, int, bool) {
 }
 
 func serve(ctx context.Context, cfg serveConfig, logger *slog.Logger) error {
-	grpcServer, err := newGRPCServer(ctx, cfg, logger)
+	grpcServer, closeUploads, err := newGRPCServer(ctx, cfg, logger)
 	if err != nil {
 		return err
 	}
+	defer closeUploads()
 
 	lis, err := net.Listen("tcp", cfg.listen)
 	if err != nil {
@@ -137,19 +138,19 @@ func serve(ctx context.Context, cfg serveConfig, logger *slog.Logger) error {
 	return serveListener(ctx, lis, grpcServer, cfg.dataDir, logger)
 }
 
-// newGRPCServer builds the server. Executions run until ctx is cancelled.
-func newGRPCServer(ctx context.Context, cfg serveConfig, logger *slog.Logger) (*grpc.Server, error) {
+// newGRPCServer builds the server and returns its upload cleanup function.
+func newGRPCServer(ctx context.Context, cfg serveConfig, logger *slog.Logger) (*grpc.Server, func(), error) {
 	token, err := auth.LoadToken(cfg.tokenFile)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	blobs, err := cas.NewDiskStore(filepath.Join(cfg.dataDir, "cas"))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	results, err := actioncache.NewDiskStore(filepath.Join(cfg.dataDir, "ac"))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	hostname, err := os.Hostname()
@@ -170,13 +171,13 @@ func newGRPCServer(ctx context.Context, cfg serveConfig, logger *slog.Logger) (*
 		Logger:         logger,
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	start := time.Now()
 	hostFingerprint, err := environment.HostFingerprint(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("fingerprint the host: %w", err)
+		return nil, nil, fmt.Errorf("fingerprint the host: %w", err)
 	}
 	logger.Info("fingerprinted the host", "fingerprint", hostFingerprint, "duration", time.Since(start))
 	environments := environment.NewSet(hostFingerprint)
@@ -187,14 +188,14 @@ func newGRPCServer(ctx context.Context, cfg serveConfig, logger *slog.Logger) (*
 		grpc.ChainStreamInterceptor(logStreamInterceptor(logger), auth.StreamInterceptor(token)),
 	)
 	grpcServer := grpc.NewServer(opts...)
-	server.Register(grpcServer, server.Config{
+	closeUploads := server.Register(grpcServer, server.Config{
 		Blobs:        blobs,
 		Results:      results,
 		Environments: environments,
 		Executor:     executor,
 		Lifetime:     ctx,
 	})
-	return grpcServer, nil
+	return grpcServer, closeUploads, nil
 }
 
 // openCgroups takes over the cgroup this process runs in, if it is delegated

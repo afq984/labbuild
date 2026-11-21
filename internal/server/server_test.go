@@ -24,7 +24,7 @@ import (
 // testEnv is a server on an in-memory connection, with clients for each
 // service and direct access to the stores behind it.
 type testEnv struct {
-	blobs        *cas.MemoryStore
+	blobs        cas.Store
 	results      *actioncache.MemoryStore
 	environments *environment.Set
 
@@ -33,6 +33,7 @@ type testEnv struct {
 	actionCache  repb.ActionCacheClient
 	byteStream   bytestream.ByteStreamClient
 	execution    repb.ExecutionClient
+	stop         func()
 }
 
 // A configOption changes the server configuration of a test environment.
@@ -52,9 +53,14 @@ func newTestEnv(t *testing.T, options ...configOption) *testEnv {
 	for _, o := range options {
 		o(&cfg)
 	}
-	Register(srv, cfg)
+	env.blobs = cfg.Blobs
+	closeUploads := Register(srv, cfg)
 	go srv.Serve(lis)
-	t.Cleanup(srv.Stop)
+	env.stop = func() {
+		srv.Stop()
+		closeUploads()
+	}
+	t.Cleanup(env.stop)
 
 	conn, err := grpc.NewClient("passthrough:///bufnet",
 		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),

@@ -70,27 +70,31 @@ type Config struct {
 	// registered and the capabilities say that execution is disabled.
 	Executor execution.Executor
 
-	// Lifetime bounds the executions: they run until it is cancelled, which
-	// is meant for server shutdown, and not just until their client goes
-	// away. If it is nil, they are not bounded.
+	// Lifetime is the server shutdown context. Executions and uploads can
+	// continue after their RPC ends. If nil, the context has no deadline or
+	// cancellation.
 	Lifetime context.Context
 
 	// Logger receives errors that no client sees. If it is nil, it is
 	// slog.Default().
 	Logger *slog.Logger
+
+	uploadIdleTime time.Duration // overrides the default in tests
 }
 
-// Register registers the services on s. It takes a *grpc.Server rather than
-// a grpc.ServiceRegistrar because the ByteStream package requires one.
-func Register(s *grpc.Server, cfg Config) {
+// Register registers the services on s. Call the returned function when s
+// stops to abort unfinished uploads and wait for their cleanup.
+func Register(s *grpc.Server, cfg Config) func() {
 	cache := &resultCache{blobs: cfg.Blobs, results: cfg.Results, environments: cfg.Environments}
+	uploads := newUploadRegistry(cfg.Lifetime, cfg.uploadIdleTime)
 	repb.RegisterCapabilitiesServer(s, &capabilitiesServer{execEnabled: cfg.Executor != nil})
 	repb.RegisterContentAddressableStorageServer(s, &casServer{blobs: cfg.Blobs})
-	bytestream.RegisterByteStreamServer(s, &byteStreamServer{blobs: cfg.Blobs})
+	bytestream.RegisterByteStreamServer(s, &byteStreamServer{blobs: cfg.Blobs, uploads: uploads})
 	repb.RegisterActionCacheServer(s, &actionCacheServer{cache: cache})
 	if cfg.Executor != nil {
 		repb.RegisterExecutionServer(s, newExecutionServer(cfg, cache))
 	}
+	return uploads.close
 }
 
 func newExecutionServer(cfg Config, cache *resultCache) *executionServer {

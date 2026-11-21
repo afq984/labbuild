@@ -20,7 +20,8 @@ const readChunkSize = 64 << 10
 // byteStreamServer implements the ByteStream service for CAS blobs.
 type byteStreamServer struct {
 	bytestream.UnimplementedByteStreamServer
-	blobs cas.Store
+	blobs   cas.Store
+	uploads *uploadRegistry
 }
 
 // Read streams a blob, from read_offset and for at most read_limit bytes if
@@ -73,9 +74,9 @@ func sendChunks(stream bytestream.ByteStream_ReadServer, r io.Reader) error {
 	}
 }
 
-// Write receives a blob and streams it into the CAS, which verifies it
-// (rule 2). Uploads cannot be resumed: write_offset must continue exactly
-// where the data received so far ends, starting at 0.
+// Write streams a blob into the CAS, which verifies it before publishing.
+// An interrupted stream can resume at the offset reported by
+// QueryWriteStatus, or restart at offset zero.
 func (s *byteStreamServer) Write(stream bytestream.ByteStream_WriteServer) error {
 	ctx := stream.Context()
 	req, err := stream.Recv()
@@ -87,6 +88,10 @@ func (s *byteStreamServer) Write(stream bytestream.ByteStream_WriteServer) error
 	if err != nil {
 		return err
 	}
+	if err := s.uploads.acquire(ctx, name); err != nil {
+		return storeError(err)
+	}
+	defer s.uploads.release(name)
 
 	// If the blob is already there, the spec has the server finish the
 	// upload at once, whatever the client has sent so far.
@@ -95,11 +100,22 @@ func (s *byteStreamServer) Write(stream bytestream.ByteStream_WriteServer) error
 		return storeError(err)
 	}
 	if len(missing) == 0 {
+		s.uploads.discard(name)
 		return stream.SendAndClose(&bytestream.WriteResponse{CommittedSize: d.Size()})
 	}
 
-	up := startUpload(ctx, s.blobs, d)
-	defer up.abort()
+	up, err := s.uploads.start(name, s.blobs, d, req.GetWriteOffset())
+	if err != nil {
+		return err
+	}
+	park := false
+	defer func() {
+		if park {
+			s.uploads.park(name)
+		} else {
+			s.uploads.discard(name)
+		}
+	}()
 	for {
 		if err := up.accept(req, name); err != nil {
 			return err
@@ -108,6 +124,7 @@ func (s *byteStreamServer) Write(stream bytestream.ByteStream_WriteServer) error
 			break
 		}
 		if req, err = stream.Recv(); err != nil {
+			park = true
 			return recvError(err)
 		}
 	}
@@ -117,8 +134,8 @@ func (s *byteStreamServer) Write(stream bytestream.ByteStream_WriteServer) error
 	return stream.SendAndClose(&bytestream.WriteResponse{CommittedSize: up.received})
 }
 
-// recvError converts an error from receiving a request. A stream that ends
-// before finish_write is an incomplete upload, which cannot be resumed.
+// recvError reports a stream closed by the client without finish_write as
+// incomplete, even though the upload can be resumed by a later stream.
 func recvError(err error) error {
 	if errors.Is(err, io.EOF) {
 		return status.Error(codes.InvalidArgument, "the stream ended before a request with finish_write")
@@ -126,48 +143,29 @@ func recvError(err error) error {
 	return err
 }
 
-// QueryWriteStatus supports no resumption: uploads leave no state behind
-// until they are complete, so a blob is either fully committed or unknown.
-// A blob in the CAS is complete. Otherwise the client starts again at
-// offset 0.
+// QueryWriteStatus reports the full size of a blob in the CAS, the received
+// size of an interrupted upload, or zero when there is no resumable state.
 func (s *byteStreamServer) QueryWriteStatus(ctx context.Context, req *bytestream.QueryWriteStatusRequest) (*bytestream.QueryWriteStatusResponse, error) {
-	_, d, err := parseWriteResourceName(req.GetResourceName())
+	name := req.GetResourceName()
+	_, d, err := parseWriteResourceName(name)
 	if err != nil {
 		return nil, err
 	}
+	if err := s.uploads.acquire(ctx, name); err != nil {
+		return nil, storeError(err)
+	}
+	defer s.uploads.release(name)
 	missing, err := s.blobs.FindMissing(ctx, []digest.Digest{d})
 	if err != nil {
 		return nil, storeError(err)
 	}
 	if len(missing) > 0 {
-		// The spec calls for NOT_FOUND for an upload that never reached
-		// the service. We can't distinguish it from a dropped upload,
-		// and Bazel treats NOT_FOUND as fatal instead of restarting.
-		return &bytestream.QueryWriteStatusResponse{}, nil
+		// With no parked upload, return zero. The spec calls for
+		// NOT_FOUND if the upload never reached the service, but Bazel
+		// treats it as fatal and we can't distinguish a dropped upload.
+		return &bytestream.QueryWriteStatusResponse{CommittedSize: s.uploads.offset(name)}, nil
 	}
 	return &bytestream.QueryWriteStatusResponse{CommittedSize: d.Size(), Complete: true}, nil
-}
-
-// upload feeds the requests of one Write to cas.Store.Put through a pipe, so
-// that a blob never has to be held in memory.
-type upload struct {
-	digest   digest.Digest
-	pipe     *io.PipeWriter
-	done     chan error // receives the result of Put, once
-	finished bool       // done has been received from
-	received int64      // bytes written to the pipe
-}
-
-func startUpload(ctx context.Context, store cas.Store, d digest.Digest) *upload {
-	pr, pw := io.Pipe()
-	up := &upload{digest: d, pipe: pw, done: make(chan error, 1)}
-	go func() {
-		err := store.Put(ctx, d, pr)
-		// If Put returned without reading everything, unblock the writer.
-		pr.CloseWithError(errors.New("upload is over"))
-		up.done <- err
-	}()
-	return up
 }
 
 // accept checks one request against the upload so far and passes its data on.
@@ -175,12 +173,10 @@ func (up *upload) accept(req *bytestream.WriteRequest, firstName string) error {
 	if n := req.GetResourceName(); n != "" && n != firstName {
 		return status.Errorf(codes.InvalidArgument, "resource_name %q differs from %q of the first request", n, firstName)
 	}
-	if req.GetWriteOffset() != up.received {
-		return status.Errorf(codes.InvalidArgument,
-			"write_offset is %d but %d bytes were received so far; uploads cannot be resumed",
-			req.GetWriteOffset(), up.received)
+	if err := checkWriteOffset(req.GetWriteOffset(), up.received); err != nil {
+		return err
 	}
-	if up.received+int64(len(req.GetData())) > up.digest.Size() {
+	if int64(len(req.GetData())) > up.digest.Size()-up.received {
 		return status.Errorf(codes.InvalidArgument, "more than the %d bytes of blob %v were sent", up.digest.Size(), up.digest)
 	}
 	if _, err := up.pipe.Write(req.GetData()); err != nil {
@@ -204,15 +200,9 @@ func (up *upload) finish() error {
 	return nil
 }
 
-// abort stops an upload that did not finish, so that Put stores nothing.
-func (up *upload) abort() {
-	if !up.finished {
-		up.pipe.CloseWithError(errors.New("upload aborted"))
-		up.wait()
+func checkWriteOffset(offset, received int64) error {
+	if offset != received {
+		return status.Errorf(codes.InvalidArgument, "write_offset is %d but %d bytes were received so far", offset, received)
 	}
-}
-
-func (up *upload) wait() error {
-	up.finished = true
-	return <-up.done
+	return nil
 }

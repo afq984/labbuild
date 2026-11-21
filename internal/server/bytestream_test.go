@@ -2,13 +2,20 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
+	"os"
+	"path/filepath"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"google.golang.org/genproto/googleapis/bytestream"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
+	"github.com/afq984/labbuild/internal/cas"
 	"github.com/afq984/labbuild/internal/digest"
 )
 
@@ -289,4 +296,178 @@ func TestQueryWriteStatus(t *testing.T) {
 
 	_, err = env.byteStream.QueryWriteStatus(t.Context(), &bytestream.QueryWriteStatusRequest{ResourceName: "bad"})
 	wantCode(t, err, codes.InvalidArgument)
+}
+
+// beginWrite waits until the server has read the first chunk and is waiting
+// for the next request, so the client can interrupt the stream at that offset.
+func (e *testEnv) beginWrite(t *testing.T, name string, data []byte) (bytestream.ByteStream_WriteClient, context.CancelFunc) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	stream, err := e.byteStream.Write(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.Send(&bytestream.WriteRequest{ResourceName: name, Data: data}); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Wait()
+	return stream, cancel
+}
+
+func (e *testEnv) wantIncomplete(t *testing.T, name string, offset int64) {
+	t.Helper()
+	resp, err := e.byteStream.QueryWriteStatus(t.Context(), &bytestream.QueryWriteStatusRequest{ResourceName: name})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.GetComplete() || resp.GetCommittedSize() != offset {
+		t.Fatalf("got %v, want an incomplete upload of %d bytes", resp, offset)
+	}
+}
+
+func TestResumeWrite(t *testing.T) {
+	for _, corrupt := range []bool{false, true} {
+		caseName := "valid data"
+		if corrupt {
+			caseName = "corrupted continuation"
+		}
+		t.Run(caseName, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				store, err := cas.NewDiskStore(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				env := newTestEnv(t, func(c *Config) { c.Blobs = store })
+				data := patterned(3000)
+				d := digest.OfBytes(data)
+				name := uploadName(d)
+				const offset = 1500
+				stream, cancel := env.beginWrite(t, name, data[:offset])
+				cancel()
+				_, err = stream.CloseAndRecv()
+				wantCode(t, err, codes.Canceled)
+				env.wantIncomplete(t, name, offset)
+
+				remaining := bytes.Clone(data[offset:])
+				if corrupt {
+					remaining[0] ^= 1
+				}
+				resp, err := env.write(t, &bytestream.WriteRequest{
+					ResourceName: name, WriteOffset: offset, Data: remaining, FinishWrite: true,
+				})
+				if corrupt {
+					wantCode(t, err, codes.InvalidArgument)
+					if env.has(t, d) {
+						t.Fatal("resumption stored corrupted data")
+					}
+					env.wantIncomplete(t, name, 0)
+					return
+				}
+				if err != nil || resp.GetCommittedSize() != d.Size() {
+					t.Fatalf("resume got %v, %v, want committed size %d", resp, err, d.Size())
+				}
+				got, _, err := env.read(t, &bytestream.ReadRequest{ResourceName: readName(d)})
+				if err != nil || !bytes.Equal(got, data) {
+					t.Fatalf("blob after resumption differs (err %v)", err)
+				}
+			})
+		})
+	}
+}
+
+func TestRestartWrite(t *testing.T) {
+	env := newTestEnv(t)
+	data := []byte("0123456789")
+	d := digest.OfBytes(data)
+	name := uploadName(d)
+	_, err := env.write(t, &bytestream.WriteRequest{ResourceName: name, Data: []byte("wrong")})
+	wantCode(t, err, codes.InvalidArgument)
+
+	// The same digest and UUID with a different suffix is a different upload.
+	env.wantIncomplete(t, name+"/other", 0)
+	_, err = env.write(t, &bytestream.WriteRequest{ResourceName: name, WriteOffset: 4, Data: data[4:], FinishWrite: true})
+	wantCode(t, err, codes.InvalidArgument)
+	if msg := status.Convert(err).Message(); msg != "write_offset is 4 but 5 bytes were received so far" {
+		t.Errorf("wrong offset error = %q", msg)
+	}
+	env.wantIncomplete(t, name, 5)
+
+	resp, err := env.write(t, &bytestream.WriteRequest{ResourceName: name, Data: data, FinishWrite: true})
+	if err != nil || resp.GetCommittedSize() != d.Size() || !env.has(t, d) {
+		t.Fatalf("restart got %v, %v, want blob of %d bytes in the CAS", resp, err, d.Size())
+	}
+}
+
+func TestQueryWriteStatusWaitsForWrite(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		env := newTestEnv(t)
+		data := []byte("0123456789")
+		name := uploadName(digest.OfBytes(data))
+		stream, stopWrite := env.beginWrite(t, name, data[:5])
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			_, err := env.byteStream.QueryWriteStatus(ctx, &bytestream.QueryWriteStatusRequest{ResourceName: name})
+			done <- err
+		}()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			t.Fatalf("QueryWriteStatus returned while Write was active (err %v)", err)
+		default:
+		}
+		cancel()
+		wantCode(t, <-done, codes.Canceled)
+		stopWrite()
+		_, err := stream.CloseAndRecv()
+		wantCode(t, err, codes.Canceled)
+		env.wantIncomplete(t, name, 5)
+	})
+}
+
+func TestParkedUploadCleanup(t *testing.T) {
+	const idle = time.Minute
+	for _, reason := range []string{"idle timeout", "server stop"} {
+		t.Run(reason, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				dir := t.TempDir()
+				store, err := cas.NewDiskStore(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				env := newTestEnv(t, func(c *Config) {
+					c.Blobs = store
+					c.uploadIdleTime = idle
+				})
+				d := digest.OfBytes([]byte("0123456789"))
+				name := uploadName(d)
+				_, err = env.write(t, &bytestream.WriteRequest{ResourceName: name, Data: []byte("01234")})
+				wantCode(t, err, codes.InvalidArgument)
+				countTempFiles := func() int {
+					entries, err := os.ReadDir(filepath.Join(dir, "tmp"))
+					if err != nil {
+						t.Fatal(err)
+					}
+					return len(entries)
+				}
+				env.wantIncomplete(t, name, 5)
+				if n := countTempFiles(); n != 1 {
+					t.Fatalf("found %d temporary files while parked, want 1", n)
+				}
+				if reason == "idle timeout" {
+					<-time.After(idle) // advances the synctest clock
+					synctest.Wait()
+					env.wantIncomplete(t, name, 0)
+				} else {
+					env.stop()
+				}
+				if n := countTempFiles(); n != 0 {
+					t.Fatalf("found %d temporary files after cleanup, want 0", n)
+				}
+			})
+		})
+	}
 }
