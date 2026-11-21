@@ -7,6 +7,7 @@ import (
 	repb "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 
 	"github.com/afq984/labbuild/internal/digest"
+	"github.com/afq984/labbuild/internal/environment"
 )
 
 func TestMemoryStoreGetMissing(t *testing.T) {
@@ -20,7 +21,8 @@ func TestMemoryStoreGetMissing(t *testing.T) {
 func TestMemoryStorePutGet(t *testing.T) {
 	s := NewMemoryStore()
 	d := digest.OfBytes([]byte("action"))
-	if err := s.Put(t.Context(), d, &Entry{Result: &repb.ActionResult{ExitCode: 3}}); err != nil {
+	env := environment.Environment{Name: "host", Fingerprint: "fp"}
+	if err := s.Put(t.Context(), d, &Entry{Result: &repb.ActionResult{ExitCode: 3}, Environment: env}); err != nil {
 		t.Fatal(err)
 	}
 	e, err := s.Get(t.Context(), d)
@@ -29,6 +31,9 @@ func TestMemoryStorePutGet(t *testing.T) {
 	}
 	if got := e.Result.GetExitCode(); got != 3 {
 		t.Errorf("exit code = %d, want 3", got)
+	}
+	if e.Environment != env {
+		t.Errorf("environment = %+v, want %+v", e.Environment, env)
 	}
 }
 

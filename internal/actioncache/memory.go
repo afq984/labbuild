@@ -41,5 +41,8 @@ func (s *MemoryStore) Put(ctx context.Context, d digest.Digest, e *Entry) error 
 
 // clone copies e so that callers cannot change what the store holds.
 func clone(e *Entry) *Entry {
-	return &Entry{Result: proto.Clone(e.Result).(*repb.ActionResult)}
+	return &Entry{
+		Result:      proto.Clone(e.Result).(*repb.ActionResult),
+		Environment: e.Environment,
+	}
 }
