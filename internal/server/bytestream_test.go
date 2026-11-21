@@ -11,6 +11,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
 	"google.golang.org/genproto/googleapis/bytestream"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -112,6 +113,29 @@ func TestReadEmptyBlob(t *testing.T) {
 	}
 }
 
+func TestReadZstd(t *testing.T) {
+	env := newTestEnv(t)
+	data := patterned(3*readChunkSize + 100)
+	d := env.put(t, data)
+	dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dec.Close()
+	for _, offset := range []int64{0, readChunkSize + 3, d.Size()} {
+		encoded, _, err := env.read(t, &bytestream.ReadRequest{
+			ResourceName: "compressed-blobs/zstd/" + d.String(), ReadOffset: offset,
+		})
+		if err != nil || len(encoded) == 0 {
+			t.Fatalf("read at %d returned %d bytes, %v", offset, len(encoded), err)
+		}
+		got, err := dec.DecodeAll(encoded, nil)
+		if err != nil || !bytes.Equal(got, data[offset:]) {
+			t.Errorf("decoded data at offset %d differs from the blob (err %v)", offset, err)
+		}
+	}
+}
+
 func TestReadErrors(t *testing.T) {
 	env := newTestEnv(t)
 	d := env.put(t, []byte("0123456789"))
@@ -127,7 +151,8 @@ func TestReadErrors(t *testing.T) {
 		{"negative limit", &bytestream.ReadRequest{ResourceName: readName(d), ReadLimit: -1}, codes.InvalidArgument},
 		{"bad resource name", &bytestream.ReadRequest{ResourceName: "blobs/nope"}, codes.InvalidArgument},
 		{"instance name", &bytestream.ReadRequest{ResourceName: "main/" + readName(d)}, codes.InvalidArgument},
-		{"compressed", &bytestream.ReadRequest{ResourceName: "compressed-blobs/zstd/" + d.String()}, codes.InvalidArgument},
+		{"compressed with limit", &bytestream.ReadRequest{ResourceName: "compressed-blobs/zstd/" + d.String(), ReadLimit: 1}, codes.InvalidArgument},
+		{"unknown compressor", &bytestream.ReadRequest{ResourceName: "compressed-blobs/gzip/" + d.String()}, codes.InvalidArgument},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

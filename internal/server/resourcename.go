@@ -15,6 +15,7 @@ import (
 // Resource names are "{instance_name}/" followed by one of
 //
 //	blobs/{hash}/{size}                                  (read)
+//	compressed-blobs/zstd/{hash}/{size}                  (read)
 //	uploads/{uuid}/blobs/{hash}/{size}[/{metadata...}]   (write)
 //
 // and the "compressed-blobs" variants of both. The instance name is empty, so
@@ -22,20 +23,24 @@ import (
 // name, which is how a non-empty instance name is recognised.
 var resourceKeywords = []string{"blobs", "uploads", "compressed-blobs", "actions", "actionResults", "operations", "capabilities"}
 
-// parseReadResourceName returns the digest of the blob that a ByteStream Read
-// asks for.
-func parseReadResourceName(name string) (digest.Digest, error) {
+// parseReadResourceName returns the blob digest and whether the client wants zstd.
+func parseReadResourceName(name string) (digest.Digest, bool, error) {
 	parts, err := splitResourceName(name)
 	if err != nil {
-		return digest.Digest{}, err
+		return digest.Digest{}, false, err
 	}
-	if parts[0] == "compressed-blobs" {
-		return digest.Digest{}, errCompressed(name)
+	compressed := parts[0] == "compressed-blobs"
+	switch {
+	case compressed && len(parts) == 4:
+		if parts[1] != "zstd" {
+			return digest.Digest{}, false, errBadResourceName(name, "only zstd compression is supported")
+		}
+	case parts[0] == "blobs" && len(parts) == 3:
+	default:
+		return digest.Digest{}, false, errBadResourceName(name, "want blobs/{hash}/{size} or compressed-blobs/zstd/{hash}/{size}")
 	}
-	if parts[0] != "blobs" || len(parts) != 3 {
-		return digest.Digest{}, errBadResourceName(name, "want blobs/{hash}/{size}")
-	}
-	return parseBlobDigest(name, parts[1], parts[2])
+	d, err := parseBlobDigest(name, parts[len(parts)-2], parts[len(parts)-1])
+	return d, compressed, err
 }
 
 // parseWriteResourceName returns the upload id and the digest of the blob

@@ -1,11 +1,13 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 
+	"github.com/klauspost/compress/zstd"
 	"google.golang.org/genproto/googleapis/bytestream"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -27,13 +29,16 @@ type byteStreamServer struct {
 // Read streams a blob, from read_offset and for at most read_limit bytes if
 // that is non-zero.
 func (s *byteStreamServer) Read(req *bytestream.ReadRequest, stream bytestream.ByteStream_ReadServer) error {
-	d, err := parseReadResourceName(req.GetResourceName())
+	d, compressed, err := parseReadResourceName(req.GetResourceName())
 	if err != nil {
 		return err
 	}
 	offset, limit := req.GetReadOffset(), req.GetReadLimit()
 	if offset < 0 || limit < 0 {
 		return status.Errorf(codes.InvalidArgument, "read_offset and read_limit must not be negative, got %d and %d", offset, limit)
+	}
+	if compressed && limit != 0 {
+		return status.Error(codes.InvalidArgument, "read_limit must be zero for compressed blobs")
 	}
 	if offset > d.Size() {
 		return status.Errorf(codes.OutOfRange, "read_offset %d is beyond the end of the %d byte blob", offset, d.Size())
@@ -52,7 +57,47 @@ func (s *byteStreamServer) Read(req *bytestream.ReadRequest, stream bytestream.B
 	if limit != 0 {
 		remaining = min(remaining, limit)
 	}
-	return sendChunks(stream, io.LimitReader(r, remaining))
+	data := io.LimitReader(r, remaining)
+	if compressed {
+		return sendZstdChunks(stream, data)
+	}
+	return sendChunks(stream, data)
+}
+
+func sendZstdChunks(stream bytestream.ByteStream_ReadServer, r io.Reader) error {
+	w := &readChunkWriter{stream: stream}
+	enc, err := zstd.NewWriter(w, zstd.WithEncoderLevel(zstd.SpeedDefault),
+		zstd.WithEncoderConcurrency(1), zstd.WithZeroFrames(true))
+	if err != nil {
+		return storeError(err)
+	}
+	if _, err = io.Copy(enc, r); err == nil {
+		err = enc.Close()
+	}
+	if w.err != nil {
+		return w.err
+	}
+	return storeErrorOrNil(err)
+}
+
+// readChunkWriter caps each response even when the encoder emits a larger block.
+type readChunkWriter struct {
+	stream bytestream.ByteStream_ReadServer
+	err    error
+}
+
+func (w *readChunkWriter) Write(data []byte) (int, error) {
+	written := 0
+	for len(data) > 0 {
+		n := min(len(data), readChunkSize)
+		if err := w.stream.Send(&bytestream.ReadResponse{Data: bytes.Clone(data[:n])}); err != nil {
+			w.err = err
+			return written, err
+		}
+		written += n
+		data = data[n:]
+	}
+	return written, nil
 }
 
 // sendChunks sends everything in r to stream in chunks.
