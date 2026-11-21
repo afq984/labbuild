@@ -2,6 +2,7 @@ package actioncache
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -12,7 +13,16 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/afq984/labbuild/internal/digest"
+	"github.com/afq984/labbuild/internal/environment"
 )
+
+// diskEntry is the JSON form of an Entry in a file. Result is the wire
+// encoding of the ActionResult, which encoding/json writes as base64.
+type diskEntry struct {
+	EnvironmentName        string `json:"environment_name"`
+	EnvironmentFingerprint string `json:"environment_fingerprint"`
+	Result                 []byte `json:"result"`
+}
 
 // DiskStore is a Store that keeps action cache entries as files on the local
 // filesystem.
@@ -64,11 +74,18 @@ func (s *DiskStore) Get(ctx context.Context, d digest.Digest) (*Entry, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read action %v: %w", d, err)
 	}
-	result := &repb.ActionResult{}
-	if err := proto.Unmarshal(data, result); err != nil {
+	var de diskEntry
+	if err := json.Unmarshal(data, &de); err != nil {
 		return nil, fmt.Errorf("decode action %v: %w", d, err)
 	}
-	return &Entry{Result: result}, nil
+	result := &repb.ActionResult{}
+	if err := proto.Unmarshal(de.Result, result); err != nil {
+		return nil, fmt.Errorf("decode result of action %v: %w", d, err)
+	}
+	return &Entry{
+		Result:      result,
+		Environment: environment.Environment{Name: de.EnvironmentName, Fingerprint: de.EnvironmentFingerprint},
+	}, nil
 }
 
 // Put encodes e's ActionResult and atomically replaces the entry for action d.
@@ -82,7 +99,15 @@ func (s *DiskStore) Put(ctx context.Context, d digest.Digest, e *Entry) (err err
 	if e == nil || e.Result == nil {
 		return fmt.Errorf("put action %v: missing action result", d)
 	}
-	data, err := proto.Marshal(e.Result)
+	result, err := proto.Marshal(e.Result)
+	if err != nil {
+		return fmt.Errorf("encode result of action %v: %w", d, err)
+	}
+	data, err := json.Marshal(diskEntry{
+		EnvironmentName:        e.Environment.Name,
+		EnvironmentFingerprint: e.Environment.Fingerprint,
+		Result:                 result,
+	})
 	if err != nil {
 		return fmt.Errorf("encode action %v: %w", d, err)
 	}

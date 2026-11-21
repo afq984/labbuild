@@ -2,6 +2,7 @@ package actioncache
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	repb "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 
 	"github.com/afq984/labbuild/internal/digest"
+	"github.com/afq984/labbuild/internal/environment"
 )
 
 func TestDiskStoreGetMissing(t *testing.T) {
@@ -38,12 +40,15 @@ func TestDiskStorePutGetAndPersist(t *testing.T) {
 	checkNoTempFiles(t, dir)
 
 	d := digest.OfBytes([]byte("action"))
-	want := &Entry{Result: &repb.ActionResult{
-		ExitCode: 3,
-		OutputFiles: []*repb.OutputFile{
-			{Path: "out.txt", Digest: digest.OfBytes([]byte("hello")).Proto()},
+	want := &Entry{
+		Result: &repb.ActionResult{
+			ExitCode: 3,
+			OutputFiles: []*repb.OutputFile{
+				{Path: "out.txt", Digest: digest.OfBytes([]byte("hello")).Proto()},
+			},
 		},
-	}}
+		Environment: environment.Environment{Name: "rootfs", Fingerprint: "sha256:abc"},
+	}
 	if err := s.Put(t.Context(), d, want); err != nil {
 		t.Fatal(err)
 	}
@@ -62,6 +67,9 @@ func TestDiskStorePutGetAndPersist(t *testing.T) {
 	got, err := s.Get(t.Context(), d)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if got.Environment != want.Environment {
+		t.Errorf("environment = %+v, want %+v", got.Environment, want.Environment)
 	}
 	if got.Result.GetExitCode() != 3 {
 		t.Errorf("exit code = %d, want 3", got.Result.GetExitCode())
@@ -120,16 +128,48 @@ func TestDiskStoreCorruptEntry(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	// Invalid protobuf wire format (truncated varint / bad wire type).
-	if err := os.WriteFile(path, []byte{0xff, 0xff, 0xff}, 0o644); err != nil {
+	for name, content := range map[string]string{
+		"not JSON":                 "\xff\xff\xff",
+		"result is not a protobuf": `{"result": "/////w=="}`, // base64 of 0xff bytes
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			_, err := s.Get(t.Context(), d)
+			if err == nil {
+				t.Fatal("Get() succeeded on corrupt entry, want error")
+			}
+			if errors.Is(err, ErrNotFound) {
+				t.Fatalf("Get() error = %v, must not be ErrNotFound", err)
+			}
+		})
+	}
+}
+
+func TestDiskStoreFileFormat(t *testing.T) {
+	s, dir := newTestDiskStore(t)
+	d := digest.OfBytes([]byte("action"))
+	e := &Entry{
+		Result:      &repb.ActionResult{ExitCode: 0},
+		Environment: environment.Environment{Name: "host", Fingerprint: "fp"},
+	}
+	if err := s.Put(t.Context(), d, e); err != nil {
 		t.Fatal(err)
 	}
-	_, err := s.Get(t.Context(), d)
-	if err == nil {
-		t.Fatal("Get() succeeded on corrupt entry, want error")
+	data, err := os.ReadFile(filepath.Join(dir, d.Hash()[:2], d.Hash()))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if errors.Is(err, ErrNotFound) {
-		t.Fatalf("Get() error = %v, must not be ErrNotFound", err)
+	var got struct {
+		Name        string `json:"environment_name"`
+		Fingerprint string `json:"environment_fingerprint"`
+	}
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatalf("entry file is not JSON: %v", err)
+	}
+	if got.Name != "host" || got.Fingerprint != "fp" {
+		t.Errorf("environment in file = %q, %q; want host, fp", got.Name, got.Fingerprint)
 	}
 }
 

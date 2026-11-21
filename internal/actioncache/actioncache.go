@@ -13,6 +13,7 @@ import (
 	repb "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 
 	"github.com/afq984/labbuild/internal/digest"
+	"github.com/afq984/labbuild/internal/environment"
 )
 
 // ErrNotFound reports that the cache has no entry for an action.
@@ -22,13 +23,19 @@ var ErrNotFound = errors.New("action result not found")
 type Entry struct {
 	// Result is the result of executing the action.
 	Result *repb.ActionResult
+
+	// Environment is the environment the action was executed in, with the
+	// fingerprint it had then. A reader must treat the entry as a miss when
+	// that environment is gone or has a different fingerprint (rule 3).
+	Environment environment.Environment
 }
 
 // Store holds entries keyed by action digest. Implementations are safe for
 // concurrent use.
 //
-// A Store does not know about the CAS: an entry may reference blobs that are
-// no longer there. Readers must check that (rule 6).
+// A Store knows neither the CAS nor the current environments: an entry may
+// reference blobs that are no longer there, or an environment that has
+// changed. Readers must check both (rules 3 and 6).
 type Store interface {
 	// Get returns the entry for the action with digest d, or ErrNotFound.
 	Get(ctx context.Context, d digest.Digest) (*Entry, error)
