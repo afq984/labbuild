@@ -4,6 +4,7 @@ package execution
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	repb "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
@@ -43,6 +44,20 @@ type Outcome struct {
 type Executor interface {
 	Execute(ctx context.Context, req Request) (Outcome, error)
 }
+
+// ErrInvalidAction is wrapped by errors that say the action, its command or
+// its input tree is malformed and can never run as given. The Execution
+// service reports it as INVALID_ARGUMENT. Running the action again fails the
+// same way, so clients should not retry.
+var ErrInvalidAction = errors.New("invalid action")
+
+// ErrInvalidOutput is wrapped by errors that say the action ran, but what it
+// left behind breaks a rule of the API, for example a symlink with an
+// absolute target when the server disallows them. The Execution service
+// reports it as FAILED_PRECONDITION, without the details that mean "missing
+// blobs". The action would break the rule again, so clients should not
+// retry.
+var ErrInvalidOutput = errors.New("invalid output")
 
 // MissingBlobsError reports that an action could not run because blobs it
 // needs are not in the CAS. The Remote Execution API has clients upload them

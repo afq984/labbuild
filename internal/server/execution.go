@@ -131,6 +131,12 @@ func (s *executionServer) outcomeResponse(xreq execution.Request, outcome execut
 	switch {
 	case errors.As(err, &missing):
 		return &repb.ExecuteResponse{Status: missingBlobsError(missing.Digests...).Proto(), Message: err.Error()}
+	case errors.Is(err, execution.ErrInvalidAction):
+		return &repb.ExecuteResponse{Status: status.New(codes.InvalidArgument, err.Error()).Proto()}
+	case errors.Is(err, execution.ErrInvalidOutput):
+		// No PreconditionFailure: clients read those as missing blobs and
+		// would upload and retry.
+		return &repb.ExecuteResponse{Status: status.New(codes.FailedPrecondition, err.Error()).Proto()}
 	case err != nil:
 		return &repb.ExecuteResponse{Status: status.New(codes.Internal, err.Error()).Proto()}
 	case outcome.Result == nil:

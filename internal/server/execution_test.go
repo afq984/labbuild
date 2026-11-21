@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"strings"
@@ -386,6 +387,39 @@ func TestExecuteDoesNotCacheUnclean(t *testing.T) {
 			}
 			if _, err := env.getResult(t, action); status.Code(err) != codes.NotFound {
 				t.Errorf("GetActionResult error = %v, want NotFound", err)
+			}
+		})
+	}
+}
+
+func TestExecuteReportsClassifiedErrors(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want codes.Code
+	}{
+		{"invalid action", fmt.Errorf("the command has no arguments: %w", execution.ErrInvalidAction), codes.InvalidArgument},
+		{"invalid output", fmt.Errorf("collect output: %w", execution.ErrInvalidOutput), codes.FailedPrecondition},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			env := newTestEnv(t, withExecutor(returning(execution.Outcome{}, tt.err)))
+			action := env.newAction(t, tt.name)
+
+			ops, err := env.execute(t, action)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp := finalResponse(t, ops)
+			wantStatus(t, resp, tt.want)
+			if got := resp.GetStatus().GetMessage(); got != tt.err.Error() {
+				t.Errorf("message = %q, want %q", got, tt.err.Error())
+			}
+			if details := resp.GetStatus().GetDetails(); len(details) != 0 {
+				t.Errorf("status has details %v, want none", details)
+			}
+			if _, ok := env.cached(t, action); ok {
+				t.Error("the result was cached")
 			}
 		})
 	}
