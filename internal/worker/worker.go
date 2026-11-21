@@ -1,0 +1,290 @@
+// Package worker runs actions on the local host. It implements
+// execution.Executor: it builds a fresh directory for each action,
+// materialises the input root there, runs the command in a sandbox, and
+// uploads what the command produced.
+//
+// The package is where rules 4 and 5 of docs/design/cache-integrity.md are
+// enforced: inputs are copies of CAS blobs, never links, and outputs are read
+// only after the action is gone, without following symlinks out of the build
+// directory.
+package worker
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"time"
+
+	repb "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	"github.com/afq984/labbuild/internal/cas"
+	"github.com/afq984/labbuild/internal/digest"
+	"github.com/afq984/labbuild/internal/environment"
+	"github.com/afq984/labbuild/internal/execution"
+	"github.com/afq984/labbuild/internal/sandbox"
+)
+
+// Config says how a Worker runs actions.
+type Config struct {
+	// Name identifies the worker in the metadata of its results.
+	Name string
+
+	// Blobs is the CAS that inputs come from and outputs go to.
+	Blobs *cas.DiskStore
+
+	// BuildRoot is the directory that holds the build directories. It must
+	// be on the same filesystem as the CAS, so that input files can be
+	// reflinked. New removes everything in it, so it must not be shared.
+	BuildRoot string
+
+	// Jobs is the number of actions that may run at once.
+	Jobs int
+
+	// DefaultTimeout applies to actions that do not set a timeout, and
+	// MaxTimeout caps the timeout of the ones that do.
+	DefaultTimeout, MaxTimeout time.Duration
+}
+
+// A Worker is an execution.Executor that runs actions in local sandboxes.
+type Worker struct {
+	cfg   Config
+	slots chan struct{}
+}
+
+var _ execution.Executor = (*Worker)(nil)
+
+// New returns a Worker. It creates the build root and removes the build
+// directories that an earlier process left behind.
+func New(cfg Config) (*Worker, error) {
+	switch {
+	case cfg.Blobs == nil:
+		return nil, errors.New("worker: no CAS")
+	case cfg.BuildRoot == "":
+		return nil, errors.New("worker: no build root")
+	case cfg.Jobs < 1:
+		return nil, fmt.Errorf("worker: jobs is %d, want at least 1", cfg.Jobs)
+	case cfg.DefaultTimeout <= 0 || cfg.MaxTimeout < cfg.DefaultTimeout:
+		return nil, errors.New("worker: want 0 < default timeout <= max timeout")
+	}
+	if err := os.MkdirAll(cfg.BuildRoot, 0o755); err != nil {
+		return nil, fmt.Errorf("create build root: %w", err)
+	}
+	entries, err := os.ReadDir(cfg.BuildRoot)
+	if err != nil {
+		return nil, fmt.Errorf("list build root: %w", err)
+	}
+	for _, entry := range entries {
+		if err := removeAll(filepath.Join(cfg.BuildRoot, entry.Name())); err != nil {
+			return nil, fmt.Errorf("remove abandoned build directory: %w", err)
+		}
+	}
+	return &Worker{cfg: cfg, slots: make(chan struct{}, cfg.Jobs)}, nil
+}
+
+// Execute runs one action. It returns an error only if the action could not
+// be run; whatever the action did, including failing, is in the Outcome.
+func (w *Worker) Execute(ctx context.Context, req execution.Request) (execution.Outcome, error) {
+	queued := time.Now()
+	select {
+	case w.slots <- struct{}{}:
+		defer func() { <-w.slots }()
+	case <-ctx.Done():
+		return execution.Outcome{}, ctx.Err()
+	}
+	meta := &repb.ExecutedActionMetadata{
+		Worker:               w.cfg.Name,
+		QueuedTimestamp:      timestamppb.New(queued),
+		WorkerStartTimestamp: timestamppb.Now(),
+	}
+
+	command, err := w.readCommand(ctx, req.Action)
+	if err != nil {
+		return execution.Outcome{}, err
+	}
+	if err := checkCommand(command, req.Action); err != nil {
+		return execution.Outcome{}, err
+	}
+	outputs, err := newOutputSpec(command)
+	if err != nil {
+		return execution.Outcome{}, err
+	}
+	if req.Environment.Name != environment.HostName {
+		return execution.Outcome{}, fmt.Errorf("unsupported environment %q: only %q exists for now", req.Environment.Name, environment.HostName)
+	}
+
+	build, err := newBuildDir(w.cfg.BuildRoot)
+	if err != nil {
+		return execution.Outcome{}, err
+	}
+	defer build.remove()
+
+	meta.InputFetchStartTimestamp = timestamppb.Now()
+	if err := w.materialize(ctx, req.Action.GetInputRootDigest(), build.work); err != nil {
+		return execution.Outcome{}, err
+	}
+	if err := outputs.createParents(build.work); err != nil {
+		return execution.Outcome{}, err
+	}
+	meta.InputFetchCompletedTimestamp = timestamppb.Now()
+
+	meta.ExecutionStartTimestamp = timestamppb.Now()
+	run, err := sandbox.Run(ctx, sandbox.Spec{
+		Args:    command.GetArguments(),
+		Env:     environ(command),
+		Root:    sandbox.HostRoot,
+		WorkDir: build.work,
+		Dir:     command.GetWorkingDirectory(),
+		Stdout:  build.stdout,
+		Stderr:  build.stderr,
+		Timeout: w.timeout(req.Action),
+	})
+	if err != nil {
+		return execution.Outcome{}, fmt.Errorf("run the action: %w", err)
+	}
+	meta.ExecutionCompletedTimestamp = timestamppb.Now()
+
+	// Run returns only when every process of the action is gone, so the
+	// build directory no longer changes under us.
+	result := &repb.ActionResult{ExitCode: int32(run.ExitCode), ExecutionMetadata: meta}
+	if err := w.collectOutputs(ctx, build.work, outputs, result); err != nil {
+		return execution.Outcome{}, err
+	}
+	if result.StdoutDigest, err = w.upload(ctx, build.stdout); err != nil {
+		return execution.Outcome{}, fmt.Errorf("upload stdout: %w", err)
+	}
+	if result.StderrDigest, err = w.upload(ctx, build.stderr); err != nil {
+		return execution.Outcome{}, fmt.Errorf("upload stderr: %w", err)
+	}
+	meta.WorkerCompletedTimestamp = timestamppb.Now()
+	return execution.Outcome{Result: result, TimedOut: run.TimedOut}, nil
+}
+
+func (w *Worker) readCommand(ctx context.Context, action *repb.Action) (*repb.Command, error) {
+	d, err := digest.FromProto(action.GetCommandDigest())
+	if err != nil {
+		return nil, fmt.Errorf("command digest: %w", err)
+	}
+	command := &repb.Command{}
+	if err := w.readMessage(ctx, d, command); err != nil {
+		var missing *execution.MissingBlobsError
+		if errors.Is(err, cas.ErrNotFound) {
+			return nil, &execution.MissingBlobsError{Digests: []digest.Digest{d}}
+		} else if errors.As(err, &missing) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("read command: %w", err)
+	}
+	return command, nil
+}
+
+// maxMessageSize bounds the messages read into memory. Commands and
+// directories are far smaller; the limit only stops a bogus digest from
+// asking for gigabytes.
+const maxMessageSize = 64 << 20
+
+func (w *Worker) readMessage(ctx context.Context, d digest.Digest, msg proto.Message) error {
+	if d.Size() > maxMessageSize {
+		return fmt.Errorf("message %v is too large", d)
+	}
+	r, err := w.cfg.Blobs.Open(ctx, d)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return fmt.Errorf("read %v: %w", d, err)
+	}
+	if err := proto.Unmarshal(data, msg); err != nil {
+		return fmt.Errorf("decode %v: %w", d, err)
+	}
+	return nil
+}
+
+// checkCommand rejects commands that ask for something other than what the
+// action's platform selected, and paths that could leave the build directory.
+func checkCommand(command *repb.Command, action *repb.Action) error {
+	if p := command.GetPlatform(); len(p.GetProperties()) > 0 && !proto.Equal(p, action.GetPlatform()) {
+		return errors.New("the command's platform differs from the action's")
+	}
+	if len(command.GetArguments()) == 0 {
+		return errors.New("the command has no arguments")
+	}
+	if err := checkRelativePath(command.GetWorkingDirectory(), true); err != nil {
+		return fmt.Errorf("working directory: %w", err)
+	}
+	return nil
+}
+
+func environ(command *repb.Command) []string {
+	var env []string
+	for _, v := range command.GetEnvironmentVariables() {
+		env = append(env, v.GetName()+"="+v.GetValue())
+	}
+	return env
+}
+
+func (w *Worker) timeout(action *repb.Action) time.Duration {
+	timeout := w.cfg.DefaultTimeout
+	if action.GetTimeout() != nil {
+		if requested := (*durationpb.Duration)(action.GetTimeout()).AsDuration(); requested > 0 {
+			timeout = requested
+		}
+	}
+	return min(timeout, w.cfg.MaxTimeout)
+}
+
+// upload stores the contents of f in the CAS, hashing and uploading through
+// the same descriptor (rule 5). Put verifies the digest again.
+func (w *Worker) upload(ctx context.Context, f *os.File) (*repb.Digest, error) {
+	// The sandbox wrote stdout and stderr through this descriptor, so its
+	// offset is at the end.
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return nil, fmt.Errorf("rewind %s: %w", f.Name(), err)
+	}
+	hasher := digest.NewHasher()
+	if _, err := io.Copy(hasher, f); err != nil {
+		return nil, fmt.Errorf("hash %s: %w", f.Name(), err)
+	}
+	d := hasher.Digest()
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return nil, fmt.Errorf("rewind %s: %w", f.Name(), err)
+	}
+	if err := w.cfg.Blobs.Put(ctx, d, f); err != nil {
+		return nil, err
+	}
+	return d.Proto(), nil
+}
+
+// digestOf returns the digest of the serialised message.
+func digestOf(msg proto.Message) (digest.Digest, error) {
+	data, err := marshal(msg)
+	return digest.OfBytes(data), err
+}
+
+// uploadMessage stores a serialised message and returns its digest.
+func (w *Worker) uploadMessage(ctx context.Context, msg proto.Message) (digest.Digest, error) {
+	data, err := marshal(msg)
+	if err != nil {
+		return digest.Digest{}, err
+	}
+	d := digest.OfBytes(data)
+	return d, w.cfg.Blobs.Put(ctx, d, bytes.NewReader(data))
+}
+
+// marshal serialises deterministically, so that equal messages have equal
+// digests.
+func marshal(msg proto.Message) ([]byte, error) {
+	data, err := proto.MarshalOptions{Deterministic: true}.Marshal(msg)
+	if err != nil {
+		return nil, fmt.Errorf("encode message: %w", err)
+	}
+	return data, nil
+}
