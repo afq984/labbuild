@@ -7,11 +7,13 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"strings"
 	"syscall"
 
 	repb "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 
 	"github.com/afq984/labbuild/internal/digest"
+	"github.com/afq984/labbuild/internal/execution"
 )
 
 // What an output path is expected to be. Paths from output_paths can be
@@ -86,6 +88,9 @@ func (s outputSpec) createParents(workDir string) error {
 // Outputs that do not exist are left out. It must run only after every
 // process of the action has exited.
 //
+// An error that wraps execution.ErrInvalidOutput means that the action
+// produced something the API does not allow.
+//
 // Everything is resolved through an os.Root, which refuses to leave workDir
 // even through symlinks, and nothing is opened before Lstat has shown that it
 // is a regular file, so that a FIFO or device that the action planted cannot
@@ -98,8 +103,37 @@ func (w *Worker) collectOutputs(ctx context.Context, workDir string, spec output
 	defer root.Close()
 	for _, r := range spec.requests {
 		if err := w.collectOutput(ctx, root, spec, r, result); err != nil {
-			return fmt.Errorf("collect output %q: %w", r.path, err)
+			return fmt.Errorf("collect output %q: %w", r.path, classifyOutputError(err))
 		}
+	}
+	return nil
+}
+
+// classifyOutputError marks errors that the action caused while we read its
+// outputs: it made something unreadable, or put a symlink in the path of an
+// output that leads out of the work directory. Everything else is ours.
+func classifyOutputError(err error) error {
+	// os.Root does not export its error for escaping paths.
+	escapes := strings.Contains(err.Error(), "path escapes from parent")
+	if errors.Is(err, fs.ErrPermission) || escapes {
+		return fmt.Errorf("%w: %w", execution.ErrInvalidOutput, err)
+	}
+	return err
+}
+
+// invalidOutputf returns an error that wraps execution.ErrInvalidOutput.
+func invalidOutputf(format string, args ...any) error {
+	return fmt.Errorf("%w: %s", execution.ErrInvalidOutput, fmt.Sprintf(format, args...))
+}
+
+// checkOutputSymlinkTarget enforces symlink_absolute_path_strategy:
+// DISALLOWED, which the server advertises: "If an action tries to create an
+// output symlink with an absolute target, a `FAILED_PRECONDITION` will be
+// returned." Relative targets are recorded as given, even if they climb out
+// of the tree: we never follow them.
+func checkOutputSymlinkTarget(name, target string) error {
+	if strings.HasPrefix(target, "/") {
+		return invalidOutputf("the symlink %q has the absolute target %q", name, target)
 	}
 	return nil
 }
@@ -119,6 +153,13 @@ func (w *Worker) collectOutput(ctx context.Context, root *os.Root, spec outputSp
 		if err != nil {
 			return err
 		}
+		if err := checkOutputSymlinkTarget(r.path, target); err != nil {
+			return err
+		}
+		// For output_files and output_directories the spec also wants
+		// FAILED_PRECONDITION if the symlink's target is of the wrong type.
+		// We skip that rule: we never follow symlinks, so we do not know
+		// the target's type.
 		link := &repb.OutputSymlink{Path: r.path, Target: target}
 		switch {
 		case !spec.legacy:
@@ -128,14 +169,24 @@ func (w *Worker) collectOutput(ctx context.Context, root *os.Root, spec outputSp
 		default:
 			result.OutputDirectorySymlinks = append(result.OutputDirectorySymlinks, link)
 		}
-	case info.Mode().IsRegular() && r.kind != directoryOutput:
+	case info.Mode().IsRegular() && r.kind == directoryOutput:
+		// "If an output of the same name as listed in `output_files` of the
+		// Command was found in `output_directories`, but was not a
+		// directory, the server will return a FAILED_PRECONDITION."
+		return invalidOutputf("%q is a regular file, but was listed in output_directories", r.path)
+	case info.IsDir() && r.kind == fileOutput:
+		// "If an output listed in `output_files` was found, but was a
+		// directory rather than a regular file, the server will return a
+		// FAILED_PRECONDITION."
+		return invalidOutputf("%q is a directory, but was listed in output_files", r.path)
+	case info.Mode().IsRegular():
 		file, err := w.uploadOutputFile(ctx, root, name, info)
 		if err != nil {
 			return err
 		}
 		file.Path = r.path
 		result.OutputFiles = append(result.OutputFiles, file)
-	case info.IsDir() && r.kind != fileOutput:
+	case info.IsDir():
 		tree, err := w.treeOf(ctx, root, name)
 		if err != nil {
 			return err
@@ -146,8 +197,7 @@ func (w *Worker) collectOutput(ctx context.Context, root *os.Root, spec outputSp
 		}
 		result.OutputDirectories = append(result.OutputDirectories, &repb.OutputDirectory{Path: r.path, TreeDigest: d.Proto()})
 	}
-	// Anything else, such as a FIFO or a directory where a file was
-	// expected, is not an output.
+	// Anything else, such as a FIFO, is not an output.
 	return nil
 }
 
@@ -185,6 +235,9 @@ func (w *Worker) treeOf(ctx context.Context, root *os.Root, name string) (*repb.
 			case fs.ModeSymlink:
 				target, err := root.Readlink(child)
 				if err != nil {
+					return nil, err
+				}
+				if err := checkOutputSymlinkTarget(child, target); err != nil {
 					return nil, err
 				}
 				dir.Symlinks = append(dir.Symlinks, &repb.SymlinkNode{Name: entry.Name(), Target: target})

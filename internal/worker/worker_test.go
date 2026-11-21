@@ -231,7 +231,7 @@ func readMessage(t *testing.T, e *testEnv, d *repb.Digest, m proto.Message) {
 
 func TestLegacyOutputFields(t *testing.T) {
 	e := newEnv(t)
-	command := sh("mkdir -p dir && echo x > dir/x && echo y > y && ln -s /etc/passwd link")
+	command := sh("mkdir -p dir && echo x > dir/x && echo y > y && ln -s y link")
 	command.OutputFiles = []string{"y", "link"}
 	command.OutputDirectories = []string{"dir"}
 	result := e.succeed(command, nil)
@@ -270,15 +270,38 @@ func TestOutputsAreNotPrecreated(t *testing.T) {
 	}
 }
 
-func TestOutputSymlinkIsNotFollowed(t *testing.T) {
+func TestAbsoluteOutputSymlinkIsRejected(t *testing.T) {
 	e := newEnv(t)
-	command := sh("ln -s /etc/passwd link && mkdir d && ln -s /etc/passwd d/inner && ln -s ../../../etc d/up")
+	for _, test := range []struct {
+		name   string
+		script string
+		output string
+	}{
+		{"output itself", "ln -s /etc/passwd link", "link"},
+		{"inside an output directory", "mkdir d && ln -s /etc/passwd d/inner", "d"},
+		{"deep inside an output directory", "mkdir -p d/e && ln -s /etc d/e/inner", "d"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			command := sh(test.script)
+			command.OutputPaths = []string{test.output}
+			_, err := e.execute(command, nil, 0)
+			if !errors.Is(err, execution.ErrInvalidOutput) {
+				t.Errorf("Execute error = %v, want ErrInvalidOutput", err)
+			}
+		})
+	}
+	e.wantBuildRootEmpty()
+}
+
+func TestRelativeOutputSymlinkIsRecordedAsGiven(t *testing.T) {
+	e := newEnv(t)
+	command := sh("ln -s ../../etc/passwd link && mkdir d && ln -s ../../../etc/passwd d/inner && ln -s ../../../etc d/up")
 	command.OutputPaths = []string{"link", "d"}
 	result := e.succeed(command, nil)
 	if len(result.GetOutputFiles()) != 0 {
 		t.Errorf("output files = %v, want none", result.GetOutputFiles())
 	}
-	if links := result.GetOutputSymlinks(); len(links) != 1 || links[0].GetPath() != "link" || links[0].GetTarget() != "/etc/passwd" {
+	if links := result.GetOutputSymlinks(); len(links) != 1 || links[0].GetPath() != "link" || links[0].GetTarget() != "../../etc/passwd" {
 		t.Errorf("output symlinks = %v", links)
 	}
 	tree := &repb.Tree{}
@@ -290,13 +313,88 @@ func TestOutputSymlinkIsNotFollowed(t *testing.T) {
 
 func TestOutputBehindEscapingSymlinkIsRejected(t *testing.T) {
 	e := newEnv(t)
-	command := sh("ln -s /etc up")
+	// The worker created up as the parent of the output; replace it.
+	command := sh("rmdir up && ln -s /etc up")
 	command.OutputPaths = []string{"up/passwd"}
-	outcome, err := e.execute(command, nil, 0)
-	// Whether this is an error or a missing output, passwd must not be read.
-	if err == nil && len(outcome.Result.GetOutputFiles()) != 0 {
-		t.Errorf("output files = %v", outcome.Result.GetOutputFiles())
+	_, err := e.execute(command, nil, 0)
+	if !errors.Is(err, execution.ErrInvalidOutput) {
+		t.Errorf("Execute error = %v, want ErrInvalidOutput", err)
 	}
+}
+
+func TestLegacyOutputTypeMismatchIsRejected(t *testing.T) {
+	e := newEnv(t)
+	for _, test := range []struct {
+		name    string
+		command func() *repb.Command
+	}{
+		{"directory in output_files", func() *repb.Command {
+			c := sh("mkdir d")
+			c.OutputFiles = []string{"d"}
+			return c
+		}},
+		{"file in output_directories", func() *repb.Command {
+			c := sh("touch f")
+			c.OutputDirectories = []string{"f"}
+			return c
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := e.execute(test.command(), nil, 0)
+			if !errors.Is(err, execution.ErrInvalidOutput) {
+				t.Errorf("Execute error = %v, want ErrInvalidOutput", err)
+			}
+		})
+	}
+}
+
+func TestOutputPathsAcceptAnyType(t *testing.T) {
+	e := newEnv(t)
+	// output_paths does not say what an output is, so nothing mismatches.
+	command := sh("mkdir d && touch f")
+	command.OutputPaths = []string{"d", "f"}
+	result := e.succeed(command, nil)
+	if len(result.GetOutputDirectories()) != 1 || len(result.GetOutputFiles()) != 1 {
+		t.Errorf("result = %v", result)
+	}
+}
+
+func TestLegacyFIFOIsNotAnOutput(t *testing.T) {
+	e := newEnv(t)
+	command := sh("mkfifo a b")
+	command.OutputFiles = []string{"a"}
+	command.OutputDirectories = []string{"b"}
+	result := e.succeed(command, nil)
+	if len(result.GetOutputFiles()) != 0 || len(result.GetOutputDirectories()) != 0 {
+		t.Errorf("result = %v, want no outputs", result)
+	}
+}
+
+func TestUnreadableOutputIsRejected(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads files whatever their mode")
+	}
+	e := newEnv(t)
+	for _, test := range []struct {
+		name   string
+		script string
+		output string
+	}{
+		{"file", "echo x > f && chmod 0 f", "f"},
+		{"directory", "mkdir d && touch d/f && chmod 0 d", "d"},
+		{"file in a directory", "mkdir d && touch d/f && chmod 0 d/f", "d"},
+		{"behind an unreadable directory", "mkdir -p d && touch d/f && chmod 0 d", "d/f"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			command := sh(test.script)
+			command.OutputPaths = []string{test.output}
+			_, err := e.execute(command, nil, 0)
+			if !errors.Is(err, execution.ErrInvalidOutput) {
+				t.Errorf("Execute error = %v, want ErrInvalidOutput", err)
+			}
+		})
+	}
+	e.wantBuildRootEmpty()
 }
 
 func TestInvalidPathsAreRejected(t *testing.T) {
