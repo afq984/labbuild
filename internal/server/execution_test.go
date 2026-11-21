@@ -329,6 +329,28 @@ func TestExecuteIgnoresStaleCacheEntry(t *testing.T) {
 	}
 }
 
+func TestExecuteDoesNotCacheWhenEnvironmentChanged(t *testing.T) {
+	var env *testEnv
+	exec := &fakeExecutor{fn: func(context.Context, execution.Request) (execution.Outcome, error) {
+		env.environments.SetHostFingerprint("host:after")
+		return execution.Outcome{Result: &repb.ActionResult{ExitCode: 0, ExecutionMetadata: &repb.ExecutedActionMetadata{Worker: "w"}}}, nil
+	}}
+	env = newTestEnv(t, withExecutor(exec))
+	action := env.newAction(t, "changing host")
+
+	ops, err := env.execute(t, action)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp := finalResponse(t, ops)
+	if got := resp.GetResult().GetExecutionMetadata().GetWorker(); got != "w" || resp.GetStatus().GetCode() != 0 {
+		t.Errorf("response = %v, want the normal result", resp)
+	}
+	if _, ok := env.cached(t, action); ok {
+		t.Error("a result produced while the environment changed was cached")
+	}
+}
+
 func TestExecuteIgnoresIncompleteCacheEntry(t *testing.T) {
 	exec := returning(execution.Outcome{Result: &repb.ActionResult{}}, nil)
 	env := newTestEnv(t, withExecutor(exec))

@@ -152,14 +152,28 @@ func (s *executionServer) outcomeResponse(xreq execution.Request, outcome execut
 	// Only clean results are cached (rule 6). A non-zero exit code is a
 	// normal result for the client, but not one to reuse.
 	if outcome.Result.GetExitCode() == 0 && !xreq.Action.GetDoNotCache() {
-		entry := &actioncache.Entry{Result: outcome.Result, Environment: xreq.Environment}
-		// The execution itself succeeded, so a failed write only costs a
-		// later cache miss.
-		if err := s.results.Put(s.lifetime, xreq.ActionDigest, entry); err != nil {
-			s.logger.Error("cannot write the action cache", "action", xreq.ActionDigest.String(), "error", err)
-		}
+		s.cacheResult(xreq, outcome.Result)
 	}
 	return s.response(s.lifetime, outcome.Result, false, req)
+}
+
+// cacheResult records result in the action cache, unless the environment
+// changed while the action ran (rule 3). The outputs may then reflect the old
+// state, the new one or a mix, and the entry would be labelled with only one
+// of them.
+func (s *executionServer) cacheResult(xreq execution.Request, result *repb.ActionResult) {
+	action := xreq.ActionDigest.String()
+	if current, ok := s.environments.Fingerprint(xreq.Environment.Name); !ok || current != xreq.Environment.Fingerprint {
+		s.logger.Warn("not caching the result: the environment changed while the action ran",
+			"action", action, "environment", xreq.Environment.Name)
+		return
+	}
+	entry := &actioncache.Entry{Result: result, Environment: xreq.Environment}
+	// The execution itself succeeded, so a failed write only costs a later
+	// cache miss.
+	if err := s.results.Put(s.lifetime, xreq.ActionDigest, entry); err != nil {
+		s.logger.Error("cannot write the action cache", "action", action, "error", err)
+	}
 }
 
 // response builds an OK response, inlining stdout and stderr as the request
