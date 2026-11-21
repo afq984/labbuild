@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
@@ -57,6 +58,12 @@ func Run(ctx context.Context, spec Spec) (Result, error) {
 		cmd.Stderr = io.MultiWriter(&diagnostic, spec.Stderr)
 	}
 	cmd.ExtraFiles = []*os.File{statusWriter}
+	if spec.Cgroup != nil {
+		// CLONE_INTO_CGROUP puts Bubblewrap in the cgroup from its first
+		// instruction, so none of its descendants can be outside it.
+		// Bubblewrap's new cgroup namespace is rooted at this cgroup.
+		cmd.SysProcAttr = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: int(spec.Cgroup.Fd())}
+	}
 	if err := cmd.Start(); err != nil {
 		return Result{}, fmt.Errorf("start Bubblewrap: %w", err)
 	}

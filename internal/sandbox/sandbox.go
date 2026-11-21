@@ -1,5 +1,4 @@
 // Package sandbox runs build actions in isolated Bubblewrap sandboxes.
-// Resource limits will be enforced by cgroups.
 package sandbox
 
 import (
@@ -50,6 +49,12 @@ type Spec struct {
 	Dir            string // Working directory relative to /work.
 	Stdout, Stderr *os.File
 	Timeout        time.Duration // Zero means no action timeout.
+
+	// Cgroup, if set, is an open cgroup v2 directory to start the sandbox
+	// in, so that every process of the action is in it from the start and
+	// its limits apply. The caller owns the descriptor and the cgroup. The
+	// action cannot see the cgroup: no cgroupfs is mounted in the sandbox.
+	Cgroup *os.File
 }
 
 // Result describes an action exit or an action terminated by its timeout.
