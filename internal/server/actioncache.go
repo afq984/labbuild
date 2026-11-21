@@ -12,6 +12,7 @@ import (
 	"github.com/afq984/labbuild/internal/actioncache"
 	"github.com/afq984/labbuild/internal/cas"
 	"github.com/afq984/labbuild/internal/digest"
+	"github.com/afq984/labbuild/internal/environment"
 )
 
 // maxInlineOutputSize is the largest stdout or stderr that GetActionResult
@@ -23,12 +24,26 @@ const maxInlineOutputSize = 1 << 20
 // clients (rule 1).
 type actionCacheServer struct {
 	repb.UnimplementedActionCacheServer
-	blobs   cas.Store
-	results actioncache.Store
+	cache *resultCache
 }
 
-// GetActionResult returns the cached result of an action, but only if every
-// blob it refers to is still in the CAS (rule 6): a result whose outputs are
+// fingerprints tells the current fingerprint of an environment. It is
+// satisfied by *environment.Set.
+type fingerprints interface {
+	Fingerprint(name string) (fingerprint string, ok bool)
+}
+
+// resultCache reads the action cache the way every client-facing path must:
+// an entry is a hit only if its environment is unchanged (rule 3) and all the
+// blobs it refers to are still in the CAS (rule 6).
+type resultCache struct {
+	blobs        cas.Store
+	results      actioncache.Store
+	environments fingerprints
+}
+
+// GetActionResult returns the cached result of an action, but only if it is
+// still valid (see resultCache): a result that is stale or whose outputs are
 // gone would make the client fail later, so it is reported as a miss.
 func (s *actionCacheServer) GetActionResult(ctx context.Context, req *repb.GetActionResultRequest) (*repb.ActionResult, error) {
 	if err := checkRequest(req.GetInstanceName(), req.GetDigestFunction()); err != nil {
@@ -38,18 +53,11 @@ func (s *actionCacheServer) GetActionResult(ctx context.Context, req *repb.GetAc
 	if err != nil {
 		return nil, err
 	}
-	entry, err := s.results.Get(ctx, action)
+	result, err := s.cache.lookup(ctx, action)
 	if err != nil {
-		return nil, storeError(err)
-	}
-	if entry.Result == nil {
-		return nil, status.Errorf(codes.Internal, "the entry for action %v has no result", action)
-	}
-
-	if err := s.checkComplete(ctx, action, entry.Result); err != nil {
 		return nil, err
 	}
-	return s.prepareResponse(ctx, entry.Result, req.GetInlineStdout(), req.GetInlineStderr())
+	return s.cache.prepareResponse(ctx, result, req.GetInlineStdout(), req.GetInlineStderr())
 }
 
 // UpdateActionResult always fails: only the executor writes the action
@@ -60,14 +68,46 @@ func (s *actionCacheServer) UpdateActionResult(ctx context.Context, req *repb.Up
 			"for Bazel, use --remote_upload_local_results=false")
 }
 
+// lookup returns the cached result for action, or NOT_FOUND if there is none
+// or it is not valid any more.
+func (c *resultCache) lookup(ctx context.Context, action digest.Digest) (*repb.ActionResult, error) {
+	entry, err := c.results.Get(ctx, action)
+	if err != nil {
+		return nil, storeError(err)
+	}
+	if entry.Result == nil {
+		return nil, status.Errorf(codes.Internal, "the entry for action %v has no result", action)
+	}
+	if err := c.checkEnvironment(action, entry.Environment); err != nil {
+		return nil, err
+	}
+	if err := c.checkComplete(ctx, action, entry.Result); err != nil {
+		return nil, err
+	}
+	return entry.Result, nil
+}
+
+// checkEnvironment returns NOT_FOUND unless the environment that produced an
+// entry exists and has the fingerprint the entry recorded.
+func (c *resultCache) checkEnvironment(action digest.Digest, env environment.Environment) error {
+	current, ok := c.environments.Fingerprint(env.Name)
+	if !ok {
+		return status.Errorf(codes.NotFound, "the result for action %v was produced in environment %q, which no longer exists", action, env.Name)
+	}
+	if current != env.Fingerprint {
+		return status.Errorf(codes.NotFound, "the result for action %v was produced in an older version of environment %q", action, env.Name)
+	}
+	return nil
+}
+
 // checkComplete returns NOT_FOUND unless every blob that result refers to is
 // in the CAS.
-func (s *actionCacheServer) checkComplete(ctx context.Context, action digest.Digest, result *repb.ActionResult) error {
-	refs, err := s.referencedBlobs(ctx, action, result)
+func (c *resultCache) checkComplete(ctx context.Context, action digest.Digest, result *repb.ActionResult) error {
+	refs, err := c.referencedBlobs(ctx, action, result)
 	if err != nil {
 		return err
 	}
-	missing, err := s.blobs.FindMissing(ctx, refs)
+	missing, err := c.blobs.FindMissing(ctx, refs)
 	if err != nil {
 		return storeError(err)
 	}
@@ -83,7 +123,7 @@ func (s *actionCacheServer) checkComplete(ctx context.Context, action digest.Dig
 // file in those Trees. A Tree that is not in the CAS is NOT_FOUND, since its
 // files cannot be listed. An entry that is malformed is INTERNAL: only the
 // executor writes entries, so that is a bug on this side.
-func (s *actionCacheServer) referencedBlobs(ctx context.Context, action digest.Digest, result *repb.ActionResult) ([]digest.Digest, error) {
+func (c *resultCache) referencedBlobs(ctx context.Context, action digest.Digest, result *repb.ActionResult) ([]digest.Digest, error) {
 	var refs []digest.Digest
 	add := func(what string, p *repb.Digest) (digest.Digest, error) {
 		d, err := digest.FromProto(p)
@@ -124,7 +164,7 @@ func (s *actionCacheServer) referencedBlobs(ctx context.Context, action digest.D
 		}
 
 		tree := &repb.Tree{}
-		if err := readMessage(ctx, s.blobs, treeDigest, tree); err != nil {
+		if err := readMessage(ctx, c.blobs, treeDigest, tree); err != nil {
 			if errors.Is(err, errMalformed) {
 				return nil, status.Errorf(codes.Internal, "the result for action %v has a malformed tree for %s: %v", action, what, err)
 			}
@@ -143,17 +183,17 @@ func (s *actionCacheServer) referencedBlobs(ctx context.Context, action digest.D
 
 // prepareResponse returns a copy of result to send to the client, with
 // stdout and stderr inlined only as far as the client asked for.
-func (s *actionCacheServer) prepareResponse(ctx context.Context, result *repb.ActionResult, inlineStdout, inlineStderr bool) (*repb.ActionResult, error) {
+func (c *resultCache) prepareResponse(ctx context.Context, result *repb.ActionResult, inlineStdout, inlineStderr bool) (*repb.ActionResult, error) {
 	resp := proto.Clone(result).(*repb.ActionResult)
 	resp.StdoutRaw, resp.StderrRaw = nil, nil
 	var err error
 	if inlineStdout {
-		if resp.StdoutRaw, err = s.inlineOutput(ctx, result.GetStdoutDigest()); err != nil {
+		if resp.StdoutRaw, err = c.inlineOutput(ctx, result.GetStdoutDigest()); err != nil {
 			return nil, err
 		}
 	}
 	if inlineStderr {
-		if resp.StderrRaw, err = s.inlineOutput(ctx, result.GetStderrDigest()); err != nil {
+		if resp.StderrRaw, err = c.inlineOutput(ctx, result.GetStderrDigest()); err != nil {
 			return nil, err
 		}
 	}
@@ -162,7 +202,7 @@ func (s *actionCacheServer) prepareResponse(ctx context.Context, result *repb.Ac
 
 // inlineOutput returns the content of a stdout or stderr blob, or nil if
 // there is none or it is too large to inline.
-func (s *actionCacheServer) inlineOutput(ctx context.Context, p *repb.Digest) ([]byte, error) {
+func (c *resultCache) inlineOutput(ctx context.Context, p *repb.Digest) ([]byte, error) {
 	if p == nil {
 		return nil, nil
 	}
@@ -170,7 +210,7 @@ func (s *actionCacheServer) inlineOutput(ctx context.Context, p *repb.Digest) ([
 	if err != nil || d.Size() == 0 || d.Size() > maxInlineOutputSize {
 		return nil, nil
 	}
-	data, err := readBlob(ctx, s.blobs, d)
+	data, err := readBlob(ctx, c.blobs, d)
 	if err != nil {
 		return nil, storeError(err)
 	}

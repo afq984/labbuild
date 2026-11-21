@@ -14,6 +14,7 @@ import (
 
 	"github.com/afq984/labbuild/internal/actioncache"
 	"github.com/afq984/labbuild/internal/cas"
+	"github.com/afq984/labbuild/internal/environment"
 )
 
 const (
@@ -37,12 +38,25 @@ func ServerOptions() []grpc.ServerOption {
 	}
 }
 
-// Register registers the services on s, backed by the given stores. It takes a
-// *grpc.Server rather than a grpc.ServiceRegistrar because the ByteStream
-// package requires one.
-func Register(s *grpc.Server, blobs cas.Store, results actioncache.Store) {
+// Config says what the services are backed by.
+type Config struct {
+	// Blobs is the CAS.
+	Blobs cas.Store
+
+	// Results is the action cache.
+	Results actioncache.Store
+
+	// Environments holds the environments actions can run in. It is
+	// required.
+	Environments *environment.Set
+}
+
+// Register registers the services on s. It takes a *grpc.Server rather than
+// a grpc.ServiceRegistrar because the ByteStream package requires one.
+func Register(s *grpc.Server, cfg Config) {
+	cache := &resultCache{blobs: cfg.Blobs, results: cfg.Results, environments: cfg.Environments}
 	repb.RegisterCapabilitiesServer(s, &capabilitiesServer{})
-	repb.RegisterContentAddressableStorageServer(s, &casServer{blobs: blobs})
-	bytestream.RegisterByteStreamServer(s, &byteStreamServer{blobs: blobs})
-	repb.RegisterActionCacheServer(s, &actionCacheServer{blobs: blobs, results: results})
+	repb.RegisterContentAddressableStorageServer(s, &casServer{blobs: cfg.Blobs})
+	bytestream.RegisterByteStreamServer(s, &byteStreamServer{blobs: cfg.Blobs})
+	repb.RegisterActionCacheServer(s, &actionCacheServer{cache: cache})
 }
