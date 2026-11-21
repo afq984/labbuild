@@ -18,12 +18,19 @@ import (
 func (e *testEnv) putResult(t *testing.T, name string, result *repb.ActionResult) digest.Digest {
 	t.Helper()
 	action := digest.OfBytes([]byte("action " + name))
+	e.putResultFor(t, action, result)
+	return action
+}
+
+// putResultFor records result as the cached result of the action, in the
+// current host environment.
+func (e *testEnv) putResultFor(t *testing.T, action digest.Digest, result *repb.ActionResult) {
+	t.Helper()
 	host, _ := e.environments.Resolve(nil)
 	entry := &actioncache.Entry{Result: result, Environment: host}
 	if err := e.results.Put(t.Context(), action, entry); err != nil {
 		t.Fatal(err)
 	}
-	return action
 }
 
 func (e *testEnv) getResult(t *testing.T, action digest.Digest, mutate ...func(*repb.GetActionResultRequest)) (*repb.ActionResult, error) {

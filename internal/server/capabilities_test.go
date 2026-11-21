@@ -31,7 +31,7 @@ func TestGetCapabilities(t *testing.T) {
 		t.Errorf("supported compressors = %v, want none", cache.GetSupportedCompressors())
 	}
 	if got.GetExecutionCapabilities().GetExecEnabled() {
-		t.Error("execution is advertised as enabled")
+		t.Error("execution is advertised as enabled without an executor")
 	}
 	if low := got.GetLowApiVersion(); low.GetMajor() != 2 || low.GetMinor() != 0 {
 		t.Errorf("low API version = %v, want 2.0", low)
@@ -45,4 +45,15 @@ func TestGetCapabilitiesRejectsInstanceName(t *testing.T) {
 	env := newTestEnv(t)
 	_, err := env.capabilities.GetCapabilities(t.Context(), &repb.GetCapabilitiesRequest{InstanceName: "main"})
 	wantCode(t, err, codes.InvalidArgument)
+}
+
+func TestGetCapabilitiesWithExecutor(t *testing.T) {
+	env := newTestEnv(t, withExecutor(&fakeExecutor{}))
+	got, err := env.capabilities.GetCapabilities(t.Context(), &repb.GetCapabilitiesRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.GetExecutionCapabilities().GetExecEnabled() {
+		t.Error("execution is not advertised as enabled")
+	}
 }

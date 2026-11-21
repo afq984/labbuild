@@ -32,9 +32,13 @@ type testEnv struct {
 	cas          repb.ContentAddressableStorageClient
 	actionCache  repb.ActionCacheClient
 	byteStream   bytestream.ByteStreamClient
+	execution    repb.ExecutionClient
 }
 
-func newTestEnv(t *testing.T) *testEnv {
+// A configOption changes the server configuration of a test environment.
+type configOption func(*Config)
+
+func newTestEnv(t *testing.T, options ...configOption) *testEnv {
 	t.Helper()
 	env := &testEnv{
 		blobs:        cas.NewMemoryStore(),
@@ -44,7 +48,11 @@ func newTestEnv(t *testing.T) *testEnv {
 
 	lis := bufconn.Listen(1 << 20)
 	srv := grpc.NewServer(ServerOptions()...)
-	Register(srv, Config{Blobs: env.blobs, Results: env.results, Environments: env.environments})
+	cfg := Config{Blobs: env.blobs, Results: env.results, Environments: env.environments, Lifetime: t.Context()}
+	for _, o := range options {
+		o(&cfg)
+	}
+	Register(srv, cfg)
 	go srv.Serve(lis)
 	t.Cleanup(srv.Stop)
 
@@ -62,6 +70,7 @@ func newTestEnv(t *testing.T) *testEnv {
 	env.cas = repb.NewContentAddressableStorageClient(conn)
 	env.actionCache = repb.NewActionCacheClient(conn)
 	env.byteStream = bytestream.NewByteStreamClient(conn)
+	env.execution = repb.NewExecutionClient(conn)
 	return env
 }
 
