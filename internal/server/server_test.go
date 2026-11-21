@@ -38,7 +38,7 @@ func newTestEnv(t *testing.T) *testEnv {
 
 	lis := bufconn.Listen(1 << 20)
 	srv := grpc.NewServer(ServerOptions()...)
-	Register(srv, env.blobs)
+	Register(srv, env.blobs, env.results)
 	go srv.Serve(lis)
 	t.Cleanup(srv.Stop)
 
