@@ -1,0 +1,195 @@
+package cas
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+
+	"github.com/afq984/labbuild/internal/digest"
+)
+
+// DiskStore is a Store that keeps immutable blob files on the local filesystem.
+type DiskStore struct {
+	blobs string
+	tmp   string
+}
+
+var _ Store = (*DiskStore)(nil)
+
+// NewDiskStore creates the store directories and removes abandoned uploads.
+// Open the directory once at startup, before starting any uploads to it.
+func NewDiskStore(dir string) (*DiskStore, error) {
+	s := &DiskStore{
+		blobs: filepath.Join(dir, "blobs", "sha256"),
+		tmp:   filepath.Join(dir, "tmp"),
+	}
+	for _, path := range []string{s.blobs, s.tmp} {
+		if err := os.MkdirAll(path, 0o755); err != nil {
+			return nil, fmt.Errorf("create CAS directory: %w", err)
+		}
+	}
+	entries, err := os.ReadDir(s.tmp)
+	if err != nil {
+		return nil, fmt.Errorf("list CAS temporary files: %w", err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		if err := os.Remove(filepath.Join(s.tmp, entry.Name())); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("remove abandoned CAS upload: %w", err)
+		}
+	}
+	return s, nil
+}
+
+// FindMissing returns the digests whose blob files are absent or have the wrong size.
+func (s *DiskStore) FindMissing(ctx context.Context, ds []digest.Digest) ([]digest.Digest, error) {
+	var missing []digest.Digest
+	for _, d := range ds {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if d == digest.Empty {
+			continue
+		}
+		if d.Hash() == "" {
+			missing = append(missing, d)
+			continue
+		}
+		info, err := os.Stat(s.blobPath(d))
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("stat blob %v: %w", d, err)
+		}
+		if err != nil || !info.Mode().IsRegular() || info.Size() != d.Size() {
+			missing = append(missing, d)
+		}
+	}
+	return missing, nil
+}
+
+// Open returns a seekable reader for the blob or an error wrapping ErrNotFound.
+func (s *DiskStore) Open(ctx context.Context, d digest.Digest) (io.ReadSeekCloser, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if d == digest.Empty {
+		return nopCloser{bytes.NewReader(nil)}, nil
+	}
+	f, err := s.openBlob(d)
+	if err != nil {
+		return nil, err
+	}
+	return f, nil
+}
+
+func (s *DiskStore) blobPath(d digest.Digest) string {
+	hash := d.Hash()
+	return filepath.Join(s.blobs, hash[:2], hash)
+}
+
+func (s *DiskStore) openBlob(d digest.Digest) (*os.File, error) {
+	if d.Hash() == "" {
+		return nil, fmt.Errorf("%v: %w", d, ErrNotFound)
+	}
+	f, err := os.Open(s.blobPath(d))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("%v: %w", d, ErrNotFound)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("open blob %v: %w", d, err)
+	}
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, fmt.Errorf("stat opened blob %v: %w", d, err)
+	}
+	if !info.Mode().IsRegular() || info.Size() != d.Size() {
+		f.Close()
+		return nil, fmt.Errorf("%v: %w", d, ErrNotFound)
+	}
+	return f, nil
+}
+
+// Put verifies a streamed upload before atomically publishing its blob file.
+func (s *DiskStore) Put(ctx context.Context, d digest.Digest, r io.Reader) (err error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r = contextReader{ctx, r}
+	if d == digest.Empty {
+		return writeVerifiedBlob(io.Discard, d, r)
+	}
+
+	f, err := os.CreateTemp(s.tmp, "upload-")
+	if err != nil {
+		return fmt.Errorf("create temporary file for blob %v: %w", d, err)
+	}
+	defer func() {
+		f.Close()
+		if err != nil {
+			os.Remove(f.Name())
+		}
+	}()
+	if err := writeVerifiedBlob(f, d, r); err != nil {
+		return err
+	}
+	path := s.blobPath(d)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return fmt.Errorf("create shard for blob %v: %w", d, err)
+	}
+	if err := f.Chmod(0o444); err != nil {
+		return fmt.Errorf("set mode for blob %v: %w", d, err)
+	}
+	// Sync the contents before a crash can leave a published name behind.
+	if err := f.Sync(); err != nil {
+		return fmt.Errorf("sync blob %v: %w", d, err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close blob %v: %w", d, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Concurrent writers can replace the file because every upload is verified.
+	if err := os.Rename(f.Name(), path); err != nil {
+		return fmt.Errorf("publish blob %v: %w", d, err)
+	}
+	return nil
+}
+
+func writeVerifiedBlob(dst io.Writer, d digest.Digest, src io.Reader) error {
+	hasher := digest.NewHasher()
+	if _, err := io.Copy(io.MultiWriter(dst, hasher), io.LimitReader(src, d.Size())); err != nil {
+		return fmt.Errorf("stream blob %v: %w", d, err)
+	}
+	if got := hasher.Digest(); got != d {
+		return fmt.Errorf("got %v, want %v: %w", got, d, ErrDigestMismatch)
+	}
+	// Check for trailing content without writing it or adding one to the size.
+	switch _, err := io.CopyN(io.Discard, src, 1); err {
+	case io.EOF:
+		return nil
+	case nil:
+		return fmt.Errorf("blob %v has trailing content: %w", d, ErrDigestMismatch)
+	default:
+		return fmt.Errorf("check end of blob %v: %w", d, err)
+	}
+}
+
+type contextReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (r contextReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.r.Read(p)
+}
