@@ -354,6 +354,41 @@ func TestExecuteDoesNotCacheWhenEnvironmentChanged(t *testing.T) {
 	}
 }
 
+func TestExecuteFollowsTheDefault(t *testing.T) {
+	exec := returning(execution.Outcome{Result: &repb.ActionResult{}}, nil)
+	env := newTestEnv(t, withExecutor(exec))
+	env.addRoots(t, "a", "b")
+	env.setDefault(t, "a")
+	action := env.newAction(t, "default")
+
+	for _, run := range []struct {
+		defaultRoot string
+		wantCached  bool
+	}{
+		{"a", false},
+		{"a", true},
+		{"b", false},
+		{"b", true},
+	} {
+		env.setDefault(t, run.defaultRoot)
+		ops, err := env.execute(t, action)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := finalResponse(t, ops).GetCachedResult(); got != run.wantCached {
+			t.Errorf("with default %s: cached_result = %v, want %v", run.defaultRoot, got, run.wantCached)
+		}
+	}
+	if exec.calls() != 2 {
+		t.Fatalf("executor ran %d times, want 2", exec.calls())
+	}
+	for i, want := range []string{"a", "b"} {
+		if got := exec.requests[i].Environment.Name; got != want {
+			t.Errorf("execution %d ran in %q, want %q", i, got, want)
+		}
+	}
+}
+
 func TestExecuteIgnoresIncompleteCacheEntry(t *testing.T) {
 	exec := returning(execution.Outcome{Result: &repb.ActionResult{}}, nil)
 	env := newTestEnv(t, withExecutor(exec))

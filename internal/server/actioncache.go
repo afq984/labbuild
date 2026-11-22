@@ -27,19 +27,20 @@ type actionCacheServer struct {
 	cache *resultCache
 }
 
-// fingerprints tells the current fingerprint of an environment. It is
-// satisfied by *environment.Set.
-type fingerprints interface {
-	Fingerprint(name string) (fingerprint string, ok bool)
+// resolver tells which environment a platform selects now. It is satisfied
+// by *environment.Set.
+type resolver interface {
+	Resolve(platform *repb.Platform) (environment.Environment, error)
 }
 
 // resultCache reads the action cache the way every client-facing path must:
-// an entry is a hit only if its environment is unchanged (rule 3) and all the
-// blobs it refers to are still in the CAS (rule 6).
+// an entry is a hit only if the action still selects the environment that
+// produced it, unchanged (rule 3), and all the blobs it refers to are still
+// in the CAS (rule 6).
 type resultCache struct {
 	blobs        cas.Store
 	results      actioncache.Store
-	environments fingerprints
+	environments resolver
 }
 
 // GetActionResult returns the cached result of an action, but only if it is
@@ -78,7 +79,7 @@ func (c *resultCache) lookup(ctx context.Context, action digest.Digest) (*repb.A
 	if entry.Result == nil {
 		return nil, status.Errorf(codes.Internal, "the entry for action %v has no result", action)
 	}
-	if err := c.checkEnvironment(action, entry.Environment); err != nil {
+	if err := c.checkEnvironment(ctx, action, entry.Environment); err != nil {
 		return nil, err
 	}
 	if err := c.checkComplete(ctx, action, entry.Result); err != nil {
@@ -87,15 +88,38 @@ func (c *resultCache) lookup(ctx context.Context, action digest.Digest) (*repb.A
 	return entry.Result, nil
 }
 
-// checkEnvironment returns NOT_FOUND unless the environment that produced an
-// entry exists and has the fingerprint the entry recorded.
-func (c *resultCache) checkEnvironment(action digest.Digest, env environment.Environment) error {
-	current, ok := c.environments.Fingerprint(env.Name)
-	if !ok {
-		return status.Errorf(codes.NotFound, "the result for action %v was produced in environment %q, which no longer exists", action, env.Name)
+// checkEnvironment returns NOT_FOUND unless the action, resolved now,
+// selects the environment that produced an entry, and that environment has
+// the fingerprint the entry recorded.
+//
+// Checking only the entry's own environment would not do: an action without
+// container-image runs in the default environment, and when the operator
+// changes the default, the action must not get what it produced on the old
+// one, even though that environment may still exist unchanged.
+//
+// The platform comes from the Action in the CAS, which its digest verifies.
+// The executor read it from there before it ran the action, so it is there
+// for every entry, as long as the CAS keeps it.
+func (c *resultCache) checkEnvironment(ctx context.Context, action digest.Digest, produced environment.Environment) error {
+	a := &repb.Action{}
+	if err := readMessage(ctx, c.blobs, action, a); err != nil {
+		switch {
+		case errors.Is(err, cas.ErrNotFound):
+			return status.Errorf(codes.NotFound, "action %v is not in the CAS, so the environment of its result cannot be checked", action)
+		case errors.Is(err, errMalformed):
+			return status.Errorf(codes.Internal, "action %v has a result but cannot be decoded: %v", action, err)
+		}
+		return storeError(err)
 	}
-	if current != env.Fingerprint {
-		return status.Errorf(codes.NotFound, "the result for action %v was produced in an older version of environment %q", action, env.Name)
+	current, err := c.environments.Resolve(a.GetPlatform())
+	if err != nil {
+		return status.Errorf(codes.NotFound, "the result for action %v is not valid here any more: %v", action, err)
+	}
+	if current.Name != produced.Name {
+		return status.Errorf(codes.NotFound, "the result for action %v was produced in environment %q, but the action now selects %q", action, produced.Name, current.Name)
+	}
+	if current.Fingerprint != produced.Fingerprint {
+		return status.Errorf(codes.NotFound, "the result for action %v was produced in an older version of environment %q", action, produced.Name)
 	}
 	return nil
 }

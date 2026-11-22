@@ -13,23 +13,54 @@ import (
 	"github.com/afq984/labbuild/internal/environment"
 )
 
-// putResult records result as the cached result of a new action and returns
-// the action digest.
+// putResult records result as the cached result of a new action without
+// platform properties and returns the action digest.
 func (e *testEnv) putResult(t *testing.T, name string, result *repb.ActionResult) digest.Digest {
 	t.Helper()
-	action := digest.OfBytes([]byte("action " + name))
+	action := e.newAction(t, name)
 	e.putResultFor(t, action, result)
 	return action
 }
 
 // putResultFor records result as the cached result of the action, in the
-// current host environment.
+// current default environment.
 func (e *testEnv) putResultFor(t *testing.T, action digest.Digest, result *repb.ActionResult) {
 	t.Helper()
-	host, _ := e.environments.Resolve(nil)
-	entry := &actioncache.Entry{Result: result, Environment: host}
+	env, _ := e.environments.Resolve(nil)
+	e.putEntry(t, action, &actioncache.Entry{Result: result, Environment: env})
+}
+
+func (e *testEnv) putEntry(t *testing.T, action digest.Digest, entry *actioncache.Entry) {
+	t.Helper()
 	if err := e.results.Put(t.Context(), action, entry); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// rootFingerprint is the fingerprint of every root filesystem in the tests,
+// so that only their names tell them apart.
+const rootFingerprint = "rootfs:test"
+
+// addRoots adds root filesystem environments with the given names.
+func (e *testEnv) addRoots(t *testing.T, names ...string) {
+	t.Helper()
+	for _, name := range names {
+		if err := e.environments.AddRoot(name, "/roots/"+name, rootFingerprint); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func (e *testEnv) setDefault(t *testing.T, name string) {
+	t.Helper()
+	if err := e.environments.SetDefault(name); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func withContainerImage(name string) func(*repb.Action) {
+	return func(a *repb.Action) {
+		a.Platform = &repb.Platform{Properties: []*repb.Platform_Property{{Name: "container-image", Value: name}}}
 	}
 }
 
@@ -279,22 +310,66 @@ func TestUpdateActionResultIsDenied(t *testing.T) {
 }
 
 func TestGetActionResultEnvironmentMismatch(t *testing.T) {
-	tests := map[string]environment.Environment{
-		"changed fingerprint": {Name: environment.HostName, Fingerprint: "an older fingerprint"},
-		"unknown environment": {Name: "removed", Fingerprint: "any"},
-		"no environment":      {},
+	tests := map[string]struct {
+		platform func(*repb.Action)
+		env      environment.Environment
+	}{
+		"changed fingerprint": {nil, environment.Environment{Name: environment.HostName, Fingerprint: "an older fingerprint"}},
+		"unknown environment": {nil, environment.Environment{Name: "removed", Fingerprint: "any"}},
+		"no environment":      {nil, environment.Environment{}},
+		"other environment":   {nil, environment.Environment{Name: "a", Fingerprint: rootFingerprint}},
+		"removed root":        {withContainerImage("removed"), environment.Environment{Name: "removed", Fingerprint: "any"}},
 	}
-	for name, env := range tests {
+	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			e := newTestEnv(t)
+			e.addRoots(t, "a")
 			c := newCompleteResult(t, e)
-			action := digest.OfBytes([]byte("stale " + name))
-			entry := &actioncache.Entry{Result: c.result, Environment: env}
-			if err := e.results.Put(t.Context(), action, entry); err != nil {
-				t.Fatal(err)
+			var mutate []func(*repb.Action)
+			if tt.platform != nil {
+				mutate = append(mutate, tt.platform)
 			}
+			action := e.newAction(t, "stale "+name, mutate...)
+			e.putEntry(t, action, &actioncache.Entry{Result: c.result, Environment: tt.env})
 			_, err := e.getResult(t, action)
 			wantCode(t, err, codes.NotFound)
 		})
+	}
+}
+
+func TestGetActionResultWithoutAction(t *testing.T) {
+	// The entry is fine, but there is no Action to tell which environment
+	// the action selects now.
+	e := newTestEnv(t)
+	c := newCompleteResult(t, e)
+	action := digest.OfBytes([]byte("an action that is not in the CAS"))
+	e.putResultFor(t, action, c.result)
+	_, err := e.getResult(t, action)
+	wantCode(t, err, codes.NotFound)
+}
+
+func TestGetActionResultFollowsTheDefault(t *testing.T) {
+	e := newTestEnv(t)
+	e.addRoots(t, "a", "b")
+	e.setDefault(t, "a")
+	c := newCompleteResult(t, e)
+	action := e.putResult(t, "no properties", c.result)
+	named := e.newAction(t, "names a", withContainerImage("a"))
+	e.putResultFor(t, named, c.result)
+
+	if _, err := e.getResult(t, action); err != nil {
+		t.Fatalf("with an unchanged default: %v", err)
+	}
+
+	e.setDefault(t, "b")
+	_, err := e.getResult(t, action)
+	wantCode(t, err, codes.NotFound)
+	if _, err := e.getResult(t, named); err != nil {
+		t.Errorf("an action that names its environment missed after the default changed: %v", err)
+	}
+
+	e.setDefault(t, "a")
+	if _, err := e.getResult(t, action); err != nil {
+		t.Errorf("after changing the default back: %v", err)
 	}
 }
