@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/afq984/labbuild/internal/digest"
 )
@@ -18,6 +19,8 @@ import (
 type DiskStore struct {
 	blobs string
 	tmp   string
+
+	publishMu sync.Mutex
 }
 
 var _ Store = (*DiskStore)(nil)
@@ -63,11 +66,11 @@ func (s *DiskStore) FindMissing(ctx context.Context, ds []digest.Digest) ([]dige
 			missing = append(missing, d)
 			continue
 		}
-		info, err := os.Stat(s.blobPath(d))
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return nil, fmt.Errorf("stat blob %v: %w", d, err)
+		present, err := blobFileMatches(s.blobPath(d), d)
+		if err != nil {
+			return nil, err
 		}
-		if err != nil || !info.Mode().IsRegular() || info.Size() != d.Size() {
+		if !present {
 			missing = append(missing, d)
 		}
 	}
@@ -98,27 +101,29 @@ func (s *DiskStore) openBlob(d digest.Digest) (*os.File, error) {
 	if d.Hash() == "" {
 		return nil, fmt.Errorf("%v: %w", d, ErrNotFound)
 	}
-	f, err := os.Open(s.blobPath(d))
+	f, err := openBlobFile(s.blobPath(d), d)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, fmt.Errorf("%v: %w", d, ErrNotFound)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("open blob %v: %w", d, err)
 	}
-	info, err := f.Stat()
-	if err != nil {
-		f.Close()
-		return nil, fmt.Errorf("stat opened blob %v: %w", d, err)
-	}
-	if !info.Mode().IsRegular() || info.Size() != d.Size() {
-		f.Close()
-		return nil, fmt.Errorf("%v: %w", d, ErrNotFound)
-	}
 	return f, nil
 }
 
+func openBlobFile(path string, d digest.Digest) (*os.File, error) {
+	present, err := blobFileMatches(path, d)
+	if err != nil {
+		return nil, err
+	}
+	if !present {
+		return nil, fs.ErrNotExist
+	}
+	return os.Open(path)
+}
+
 // Put verifies a streamed upload before atomically publishing its blob file.
-func (s *DiskStore) Put(ctx context.Context, d digest.Digest, r io.Reader) (err error) {
+func (s *DiskStore) Put(ctx context.Context, d digest.Digest, r io.Reader) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -131,12 +136,8 @@ func (s *DiskStore) Put(ctx context.Context, d digest.Digest, r io.Reader) (err 
 	if err != nil {
 		return fmt.Errorf("create temporary file for blob %v: %w", d, err)
 	}
-	defer func() {
-		f.Close()
-		if err != nil {
-			os.Remove(f.Name())
-		}
-	}()
+	defer os.Remove(f.Name())
+	defer f.Close()
 	if err := writeVerifiedBlob(f, d, r); err != nil {
 		return err
 	}
@@ -168,7 +169,7 @@ func (s *DiskStore) PutFile(ctx context.Context, f *os.File) (digest.Digest, err
 	return s.putFile(ctx, f, reflink)
 }
 
-func (s *DiskStore) putFile(ctx context.Context, src *os.File, cloneFile func(dst, src *os.File) error) (d digest.Digest, err error) {
+func (s *DiskStore) putFile(ctx context.Context, src *os.File, cloneFile func(dst, src *os.File) error) (digest.Digest, error) {
 	if err := ctx.Err(); err != nil {
 		return digest.Digest{}, err
 	}
@@ -176,12 +177,8 @@ func (s *DiskStore) putFile(ctx context.Context, src *os.File, cloneFile func(ds
 	if err != nil {
 		return digest.Digest{}, fmt.Errorf("create temporary blob for %q: %w", src.Name(), err)
 	}
-	defer func() {
-		f.Close()
-		if err != nil || d == digest.Empty {
-			os.Remove(f.Name())
-		}
-	}()
+	defer os.Remove(f.Name())
+	defer f.Close()
 
 	hasher := digest.NewHasher()
 	switch err := cloneFile(f, src); {
@@ -197,7 +194,7 @@ func (s *DiskStore) putFile(ctx context.Context, src *os.File, cloneFile func(ds
 			return digest.Digest{}, fmt.Errorf("hash reflink of %q: %w", src.Name(), err)
 		}
 	}
-	d = hasher.Digest()
+	d := hasher.Digest()
 	if d == digest.Empty {
 		return d, nil
 	}
@@ -222,14 +219,44 @@ func (s *DiskStore) publishBlob(ctx context.Context, d digest.Digest, f *os.File
 	if err := f.Close(); err != nil {
 		return fmt.Errorf("close blob %v: %w", d, err)
 	}
+	// Keep another writer from repairing the destination between checking
+	// it and replacing it.
+	s.publishMu.Lock()
+	defer s.publishMu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	// Concurrent writers can replace the file because every upload is verified.
+	replace, err := linkBlob(f.Name(), path, d)
+	if err != nil || !replace {
+		return err
+	}
 	if err := os.Rename(f.Name(), path); err != nil {
-		return fmt.Errorf("publish blob %v: %w", d, err)
+		return fmt.Errorf("replace invalid blob %v: %w", d, err)
 	}
 	return nil
+}
+
+func blobFileMatches(path string, d digest.Digest) (bool, error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("stat blob %v: %w", d, err)
+	}
+	return info.Mode().IsRegular() && info.Size() == d.Size(), nil
+}
+
+// linkBlob keeps an existing valid file and signals when an invalid
+// destination needs to be replaced instead.
+func linkBlob(src, dst string, d digest.Digest) (replace bool, err error) {
+	if err := os.Link(src, dst); errors.Is(err, fs.ErrExist) {
+		present, err := blobFileMatches(dst, d)
+		return !present, err
+	} else if err != nil {
+		return false, fmt.Errorf("publish blob %v: %w", d, err)
+	}
+	return false, nil
 }
 
 func writeVerifiedBlob(dst io.Writer, d digest.Digest, src io.Reader) error {

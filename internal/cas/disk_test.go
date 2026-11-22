@@ -104,6 +104,41 @@ func TestDiskStoreConcurrentPuts(t *testing.T) {
 	checkNoDiskUploads(t, dir)
 }
 
+func TestDiskStoreKeepsExistingBlob(t *testing.T) {
+	s, dir := newTestDiskStore(t)
+	ctx := t.Context()
+	const content = "hello"
+	d := digest.OfBytes([]byte(content))
+	if err := s.Put(ctx, d, strings.NewReader(content)); err != nil {
+		t.Fatal(err)
+	}
+	path := diskBlobPath(dir, d)
+	original, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Put(ctx, d, strings.NewReader(content)); err != nil {
+		t.Fatal(err)
+	}
+	checkSameDiskFile(t, path, original)
+	checkNoDiskUploads(t, dir)
+
+	src := filepath.Join(t.TempDir(), "output")
+	if err := os.WriteFile(src, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if got, err := s.PutFile(ctx, f); err != nil || got != d {
+		t.Fatalf("PutFile = %v, %v, want %v", got, err, d)
+	}
+	checkSameDiskFile(t, path, original)
+	checkNoDiskUploads(t, dir)
+}
+
 func TestDiskStoreWrongSize(t *testing.T) {
 	s, dir := newTestDiskStore(t)
 	d := digest.OfBytes([]byte("hello"))
@@ -125,6 +160,35 @@ func TestDiskStoreWrongSize(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkDiskBlob(t, s, d, "hello")
+	checkNoDiskUploads(t, dir)
+}
+
+func TestDiskStoreWrongType(t *testing.T) {
+	s, dir := newTestDiskStore(t)
+	d := digest.OfBytes([]byte("hello"))
+	target := filepath.Join(dir, "other-file")
+	if err := os.WriteFile(target, []byte("jello"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	path := diskBlobPath(dir, d)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, path); err != nil {
+		t.Fatal(err)
+	}
+	checkMissingDiskBlobs(t, s, []digest.Digest{d}, []digest.Digest{d})
+	if r, err := s.Open(t.Context(), d); !errors.Is(err, ErrNotFound) {
+		if r != nil {
+			r.Close()
+		}
+		t.Fatalf("Open with a symlink at the blob path = %v, want ErrNotFound", err)
+	}
+	if err := s.Put(t.Context(), d, strings.NewReader("hello")); err != nil {
+		t.Fatal(err)
+	}
+	checkDiskBlob(t, s, d, "hello")
+	checkNoDiskUploads(t, dir)
 }
 
 func TestDiskStoreEmpty(t *testing.T) {
@@ -368,6 +432,17 @@ func checkFileMode(t *testing.T, path string, want fs.FileMode) {
 	}
 	if info.Mode() != want {
 		t.Fatalf("mode of %q = %v, want %v", path, info.Mode(), want)
+	}
+}
+
+func checkSameDiskFile(t *testing.T, path string, original fs.FileInfo) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(info, original) {
+		t.Fatalf("file at %q was replaced", path)
 	}
 }
 
