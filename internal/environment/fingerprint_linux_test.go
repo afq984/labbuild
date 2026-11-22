@@ -3,7 +3,10 @@ package environment
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/afq984/labbuild/internal/sandbox"
 )
 
 // fingerprintOf fingerprints roots with a fixed header.
@@ -158,6 +161,56 @@ func TestHostFingerprint(t *testing.T) {
 	}
 	if len(fp) != len("host:")+64 || fp[:5] != "host:" {
 		t.Errorf("fingerprint = %q, want host: and 64 hex digits", fp)
+	}
+}
+
+// rootFingerprint returns RootFingerprint(dir), or skips the test if
+// Bubblewrap, which every fingerprint describes, is missing.
+func rootFingerprint(t *testing.T, dir string) string {
+	t.Helper()
+	if _, err := sandbox.BubblewrapVersion(); err != nil {
+		t.Skip(err)
+	}
+	fp, err := RootFingerprint(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fp
+}
+
+func TestRootFingerprint(t *testing.T) {
+	a, b := t.TempDir(), t.TempDir()
+	write(t, filepath.Join(a, "file"), "a")
+	write(t, filepath.Join(b, "file"), "b")
+
+	fp := rootFingerprint(t, a)
+	if len(fp) != len("rootfs:")+64 || !strings.HasPrefix(fp, "rootfs:") {
+		t.Errorf("fingerprint = %q, want rootfs: and 64 hex digits", fp)
+	}
+	if again := rootFingerprint(t, a); again != fp {
+		t.Error("the fingerprint of an unchanged root changed")
+	}
+	if rootFingerprint(t, b) == fp {
+		t.Error("two roots have the same fingerprint")
+	}
+	write(t, filepath.Join(a, "file"), "A")
+	if rootFingerprint(t, a) == fp {
+		t.Error("changing a file in the root did not change its fingerprint")
+	}
+}
+
+func TestRootFingerprintNeedsADirectory(t *testing.T) {
+	base := t.TempDir()
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(t.TempDir(), link); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(base, "file")
+	write(t, file, "")
+	for _, dir := range []string{link, file, filepath.Join(base, "absent")} {
+		if _, err := RootFingerprint(t.Context(), dir); err == nil {
+			t.Errorf("RootFingerprint(%s) succeeded, want an error", dir)
+		}
 	}
 }
 

@@ -275,10 +275,14 @@ func watchHostFingerprint(ctx context.Context, environments *environment.Set, in
 			continue
 		}
 		previous, _ := environments.Fingerprint(environment.HostName)
-		if next != previous {
-			environments.SetHostFingerprint(next)
-			logger.Info("the host changed", "fingerprint", next, "previous", previous, "duration", time.Since(start))
+		if next == previous {
+			continue
 		}
+		if err := environments.SetFingerprint(environment.HostName, next); err != nil {
+			logger.Error("cannot update the host fingerprint", "err", err)
+			continue
+		}
+		logger.Info("the host changed", "fingerprint", next, "previous", previous, "duration", time.Since(start))
 	}
 }
 

@@ -10,6 +10,8 @@ import (
 	"golang.org/x/sys/cpu"
 
 	repb "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
+
+	"github.com/afq984/labbuild/internal/sandbox"
 )
 
 func TestResolve(t *testing.T) {
@@ -19,8 +21,8 @@ func TestResolve(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Resolve(%v): %v", p, err)
 		}
-		if env.Name != HostName {
-			t.Errorf("Resolve(%v) = %q, want %q", p, env.Name, HostName)
+		if env.Name != HostName || env.Root != sandbox.HostRoot {
+			t.Errorf("Resolve(%v) = %+v, want the host environment on %q", p, env, sandbox.HostRoot)
 		}
 		if fp, ok := s.Fingerprint(env.Name); !ok || fp != env.Fingerprint {
 			t.Errorf("Fingerprint(%q) = %q, %v; want %q, true", env.Name, fp, ok, env.Fingerprint)
@@ -28,34 +30,51 @@ func TestResolve(t *testing.T) {
 	}
 }
 
-func TestSetHostFingerprint(t *testing.T) {
+func TestSetFingerprint(t *testing.T) {
 	s := NewSet("host:a")
-	s.SetHostFingerprint("host:b")
+	if err := s.AddRoot("debian", "/roots/debian", "rootfs:a"); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{HostName, "debian"} {
+		if err := s.SetFingerprint(name, "changed"); err != nil {
+			t.Fatal(err)
+		}
+		if fp, _ := s.Fingerprint(name); fp != "changed" {
+			t.Errorf("Fingerprint(%q) = %q, want changed", name, fp)
+		}
+	}
 	env, err := s.Resolve(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if env.Fingerprint != "host:b" {
-		t.Errorf("Resolve fingerprint = %q, want host:b", env.Fingerprint)
+	if env.Fingerprint != "changed" {
+		t.Errorf("Resolve fingerprint = %q, want changed", env.Fingerprint)
 	}
-	if fp, _ := s.Fingerprint(HostName); fp != "host:b" {
-		t.Errorf("Fingerprint = %q, want host:b", fp)
+	if err := s.SetFingerprint("no-such-environment", "x"); err == nil {
+		t.Error("SetFingerprint accepted an unknown environment")
 	}
 }
 
 // TestSetConcurrentUse is meant for the race detector.
 func TestSetConcurrentUse(t *testing.T) {
 	s := NewSet("host:0")
+	if err := s.AddRoot("debian", "/roots/debian", "rootfs:0"); err != nil {
+		t.Fatal(err)
+	}
 	var wg sync.WaitGroup
 	for i := range 4 {
 		wg.Go(func() {
 			for range 100 {
-				s.SetHostFingerprint(fmt.Sprintf("host:%d", i))
+				s.SetFingerprint(HostName, fmt.Sprintf("host:%d", i))
+				s.SetFingerprint("debian", fmt.Sprintf("rootfs:%d", i))
 			}
 		})
 		wg.Go(func() {
 			for range 100 {
 				if _, err := s.Resolve(nil); err != nil {
+					t.Error(err)
+				}
+				if _, err := s.Resolve(platform("container-image", "debian")); err != nil {
 					t.Error(err)
 				}
 				s.Fingerprint(HostName)
@@ -153,8 +172,8 @@ func TestResolveISA(t *testing.T) {
 }
 
 func TestResolveRejectsOtherProperties(t *testing.T) {
-	_, err := NewSet("host:a").Resolve(platform("OSFamily", runtime.GOOS, "container-image", "docker://x"))
-	want := `unsupported platform property "container-image": labbuild accepts only OSFamily, ISA and resources:*`
+	_, err := NewSet("host:a").Resolve(platform("OSFamily", runtime.GOOS, "dockerNetwork", "standard"))
+	want := `unsupported platform property "dockerNetwork": labbuild accepts only OSFamily, ISA, container-image and resources:*`
 	if err == nil || err.Error() != want {
 		t.Errorf("error = %v, want %q", err, want)
 	}
@@ -171,5 +190,115 @@ func TestResolveLeavesResourcesToTheExecutor(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "unsupported platform property") {
 			t.Errorf("Resolve(%q) error = %v, want unsupported property", name, err)
 		}
+	}
+}
+
+// setWithRoots returns a Set with the host and root filesystem environments
+// named a and b.
+func setWithRoots(t *testing.T) *Set {
+	t.Helper()
+	s := NewSet("host:fp")
+	for _, name := range []string{"b", "a"} {
+		if err := s.AddRoot(name, "/roots/"+name, "rootfs:"+name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return s
+}
+
+func TestResolveRootByName(t *testing.T) {
+	s := setWithRoots(t)
+	for _, name := range []string{"a", "b"} {
+		env, err := s.Resolve(platform("container-image", name, "OSFamily", runtime.GOOS))
+		want := Environment{Name: name, Fingerprint: "rootfs:" + name, Root: sandbox.Root("/roots/" + name)}
+		if err != nil || env != want {
+			t.Errorf("Resolve(container-image=%s) = %+v, %v; want %+v", name, env, err, want)
+		}
+	}
+	env, err := s.Resolve(nil)
+	if err != nil || env.Name != HostName {
+		t.Errorf("Resolve without container-image = %+v, %v; want the host", env, err)
+	}
+}
+
+func TestResolveUnknownRoot(t *testing.T) {
+	tests := []struct {
+		name    string
+		set     *Set
+		image   string
+		wantErr string
+	}{
+		{"unknown", setWithRoots(t), "c", `platform property container-image: no root filesystem named "c" (this server has "a", "b")`},
+		{"not exactly the name", setWithRoots(t), "A", `no root filesystem named "A"`},
+		{"the host", setWithRoots(t), HostName, `no root filesystem named "host"`},
+		{"empty", setWithRoots(t), "", `no root filesystem named ""`},
+		{"no roots", NewSet("host:fp"), "a", `no root filesystem named "a": this server has none`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := tt.set.Resolve(platform("container-image", tt.image))
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("Resolve error = %v, want it to contain %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestResolveContainerImageTwice(t *testing.T) {
+	for _, images := range [][]string{{"a", "a"}, {"a", "b"}} {
+		_, err := setWithRoots(t).Resolve(platform("container-image", images[0], "container-image", images[1]))
+		if err == nil || !strings.Contains(err.Error(), "2 container-image properties, want at most one") {
+			t.Errorf("Resolve(container-image=%s, container-image=%s) error = %v, want at most one", images[0], images[1], err)
+		}
+	}
+}
+
+func TestDefault(t *testing.T) {
+	s := setWithRoots(t)
+	if err := s.SetDefault("a"); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []*repb.Platform{nil, platform("OSFamily", runtime.GOOS)} {
+		if env, err := s.Resolve(p); err != nil || env.Name != "a" {
+			t.Errorf("Resolve(%v) = %+v, %v; want the default, a", p, env, err)
+		}
+	}
+	if env, err := s.Resolve(platform("container-image", "b")); err != nil || env.Name != "b" {
+		t.Errorf("Resolve(container-image=b) = %+v, %v; want b", env, err)
+	}
+	if _, err := s.Resolve(platform("container-image", HostName)); err == nil {
+		t.Error("an action selected the host")
+	}
+
+	for _, name := range []string{"c", HostName, ""} {
+		if err := s.SetDefault(name); err == nil || !strings.Contains(err.Error(), "no root filesystem named") {
+			t.Errorf("SetDefault(%q) error = %v, want no such root filesystem", name, err)
+		}
+	}
+	if env, _ := s.Resolve(nil); env.Name != "a" {
+		t.Errorf("a rejected SetDefault changed the default to %q", env.Name)
+	}
+}
+
+func TestAddRootRejects(t *testing.T) {
+	s := setWithRoots(t)
+	tests := []struct {
+		name, root, dir, wantErr string
+	}{
+		{"no name", "", "/roots/x", "needs a name"},
+		{"the host's name", HostName, "/roots/x", "reserved for the host"},
+		{"relative directory", "x", "roots/x", "not an absolute path"},
+		{"HostRoot as directory", "x", string(sandbox.HostRoot), "not an absolute path"},
+		{"duplicate", "a", "/roots/other", `already a root filesystem named "a"`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := s.AddRoot(tt.root, tt.dir, "rootfs:x"); err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("AddRoot(%q, %q) error = %v, want it to contain %q", tt.root, tt.dir, err, tt.wantErr)
+			}
+		})
+	}
+	if env, _ := s.Resolve(platform("container-image", "a")); env.Root != "/roots/a" {
+		t.Errorf("a rejected AddRoot replaced a: %+v", env)
 	}
 }

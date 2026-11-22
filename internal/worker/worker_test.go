@@ -19,6 +19,7 @@ import (
 	"github.com/afq984/labbuild/internal/digest"
 	"github.com/afq984/labbuild/internal/environment"
 	"github.com/afq984/labbuild/internal/execution"
+	"github.com/afq984/labbuild/internal/sandbox"
 	"github.com/afq984/labbuild/internal/worker"
 )
 
@@ -38,6 +39,10 @@ func skipWithoutSandbox(t *testing.T) {
 		t.Skipf("Bubblewrap namespaces unavailable: %v (%s)", err, strings.TrimSpace(string(output)))
 	}
 }
+
+// hostEnvironment runs actions on the host, like the default environment of
+// a server.
+var hostEnvironment = environment.Environment{Name: environment.HostName, Root: sandbox.HostRoot}
 
 type testEnv struct {
 	t         *testing.T
@@ -136,7 +141,7 @@ func (e *testEnv) execute(command *repb.Command, root *repb.Directory, timeout t
 	}
 	return e.worker.Execute(e.t.Context(), execution.Request{
 		Action:      action,
-		Environment: environment.Environment{Name: environment.HostName},
+		Environment: hostEnvironment,
 	})
 }
 
@@ -537,7 +542,7 @@ func TestMalformedMessagesAreRejected(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			_, err := e.worker.Execute(t.Context(), execution.Request{
 				Action:      test.action,
-				Environment: environment.Environment{Name: environment.HostName},
+				Environment: hostEnvironment,
 			})
 			if !errors.Is(err, execution.ErrInvalidAction) {
 				t.Errorf("Execute error = %v, want ErrInvalidAction", err)
@@ -615,7 +620,7 @@ func TestMissingCommand(t *testing.T) {
 	command := digest.OfBytes([]byte("no such command"))
 	_, err := e.worker.Execute(t.Context(), execution.Request{
 		Action:      &repb.Action{CommandDigest: command.Proto(), InputRootDigest: e.putMessage(&repb.Directory{})},
-		Environment: environment.Environment{Name: environment.HostName},
+		Environment: hostEnvironment,
 	})
 	var missing *execution.MissingBlobsError
 	if !errors.As(err, &missing) || len(missing.Digests) != 1 || missing.Digests[0] != command {
@@ -706,17 +711,24 @@ func TestEnvironmentVariables(t *testing.T) {
 	}
 }
 
-func TestUnknownEnvironmentIsAnError(t *testing.T) {
+func TestRunsOnTheEnvironmentsRoot(t *testing.T) {
 	e := newEnv(t)
-	_, err := e.worker.Execute(t.Context(), execution.Request{
+	// The host has /bin/true, an empty root filesystem does not.
+	outcome, err := e.worker.Execute(t.Context(), execution.Request{
 		Action: &repb.Action{
 			CommandDigest:   e.putMessage(&repb.Command{Arguments: []string{"/bin/true"}}),
 			InputRootDigest: e.putMessage(&repb.Directory{}),
 		},
-		Environment: environment.Environment{Name: "other"},
+		Environment: environment.Environment{Name: "empty", Root: sandbox.Root(t.TempDir())},
 	})
-	if err == nil {
-		t.Error("Execute succeeded")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outcome.Result.GetExitCode() == 0 {
+		t.Error("/bin/true ran in an empty root filesystem")
+	}
+	if stderr := e.read(outcome.Result.GetStderrDigest()); !strings.Contains(stderr, "/bin/true") {
+		t.Errorf("stderr = %q, want a diagnostic about /bin/true", stderr)
 	}
 }
 
@@ -762,7 +774,7 @@ func (e *testEnv) executeWithPlatform(nameValues ...string) (execution.Outcome, 
 			InputRootDigest: e.putMessage(&repb.Directory{}),
 			Platform:        platform,
 		},
-		Environment: environment.Environment{Name: environment.HostName},
+		Environment: hostEnvironment,
 	})
 }
 

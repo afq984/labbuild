@@ -33,31 +33,67 @@ import (
 // programs: any write, rename or permission change updates it, even when the
 // modification time is put back.
 func HostFingerprint(ctx context.Context) (string, error) {
-	bwrap, err := sandbox.BubblewrapVersion()
+	header, err := fingerprintHeader()
 	if err != nil {
 		return "", err
-	}
-	var uts unix.Utsname
-	if err := unix.Uname(&uts); err != nil {
-		return "", fmt.Errorf("read the kernel release: %w", err)
-	}
-	cpuinfo, err := os.ReadFile("/proc/cpuinfo")
-	if err != nil {
-		return "", fmt.Errorf("read the CPU description: %w", err)
-	}
-	header := []string{
-		sandbox.Version,
-		bwrap,
-		runtime.GOOS,
-		runtime.GOARCH,
-		unix.ByteSliceToString(uts.Release[:]),
-		cpuIdentity(string(cpuinfo)),
 	}
 	fp, err := fingerprintTrees(ctx, header, sandbox.HostDirs)
 	if err != nil {
 		return "", err
 	}
 	return "host:" + fp, nil
+}
+
+// RootFingerprint describes the root filesystem environment on dir as it is
+// now: what an action running on sandbox.Root(dir) can observe. Like
+// HostFingerprint, and for the same reasons, it covers the sandbox,
+// Bubblewrap, the kernel, the CPU, and the metadata of everything below dir.
+//
+// Below dir, the walk describes symlinks rather than following them, like
+// the sandbox. dir itself must not be a symlink, because the sandbox would
+// follow that one.
+func RootFingerprint(ctx context.Context, dir string) (string, error) {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return "", fmt.Errorf("inspect root filesystem: %w", err)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("root filesystem %s is not a directory", dir)
+	}
+	header, err := fingerprintHeader()
+	if err != nil {
+		return "", err
+	}
+	fp, err := fingerprintTrees(ctx, header, []string{dir})
+	if err != nil {
+		return "", err
+	}
+	return "rootfs:" + fp, nil
+}
+
+// fingerprintHeader describes what every environment shares: the sandbox,
+// Bubblewrap, the OS and architecture, the kernel and the CPU.
+func fingerprintHeader() ([]string, error) {
+	bwrap, err := sandbox.BubblewrapVersion()
+	if err != nil {
+		return nil, err
+	}
+	var uts unix.Utsname
+	if err := unix.Uname(&uts); err != nil {
+		return nil, fmt.Errorf("read the kernel release: %w", err)
+	}
+	cpuinfo, err := os.ReadFile("/proc/cpuinfo")
+	if err != nil {
+		return nil, fmt.Errorf("read the CPU description: %w", err)
+	}
+	return []string{
+		sandbox.Version,
+		bwrap,
+		runtime.GOOS,
+		runtime.GOARCH,
+		unix.ByteSliceToString(uts.Release[:]),
+		cpuIdentity(string(cpuinfo)),
+	}, nil
 }
 
 // cpuFields are the /proc/cpuinfo fields that identify a CPU model and its

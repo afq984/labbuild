@@ -27,6 +27,8 @@ type Entry struct {
 	// Environment is the environment the action was executed in, with the
 	// fingerprint it had then. A reader must treat the entry as a miss when
 	// that environment is gone or has a different fingerprint (rule 3).
+	// Stores need to keep only its name and fingerprint; DiskStore does not
+	// keep its root, which is the server's configuration.
 	Environment environment.Environment
 }
 

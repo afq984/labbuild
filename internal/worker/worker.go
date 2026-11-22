@@ -1,7 +1,8 @@
 // Package worker runs actions on the local host. It implements
 // execution.Executor: it builds a fresh directory for each action,
-// materialises the input root there, runs the command in a sandbox, and
-// uploads what the command produced.
+// materialises the input root there, runs the command in a sandbox on the
+// root filesystem of the action's environment, and uploads what the command
+// produced.
 //
 // The package is where rules 4 and 5 of docs/design/cache-integrity.md are
 // enforced: inputs are copies of CAS blobs, never links, and outputs are read
@@ -28,7 +29,6 @@ import (
 	"github.com/afq984/labbuild/internal/cas"
 	"github.com/afq984/labbuild/internal/cgroup"
 	"github.com/afq984/labbuild/internal/digest"
-	"github.com/afq984/labbuild/internal/environment"
 	"github.com/afq984/labbuild/internal/execution"
 	"github.com/afq984/labbuild/internal/sandbox"
 )
@@ -143,9 +143,6 @@ func (w *Worker) Execute(ctx context.Context, req execution.Request) (execution.
 	if err != nil {
 		return execution.Outcome{}, err
 	}
-	if req.Environment.Name != environment.HostName {
-		return execution.Outcome{}, fmt.Errorf("unsupported environment %q: only %q exists for now", req.Environment.Name, environment.HostName)
-	}
 
 	build, err := newBuildDir(w.cfg.BuildRoot)
 	if err != nil {
@@ -166,7 +163,7 @@ func (w *Worker) Execute(ctx context.Context, req execution.Request) (execution.
 	run, message, err := w.runSandbox(ctx, sandbox.Spec{
 		Args:    command.GetArguments(),
 		Env:     environ(command),
-		Root:    sandbox.HostRoot,
+		Root:    req.Environment.Root,
 		WorkDir: build.work,
 		Dir:     command.GetWorkingDirectory(),
 		Stdout:  build.stdout,

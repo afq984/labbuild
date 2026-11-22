@@ -335,7 +335,7 @@ func TestExecuteIgnoresStaleCacheEntry(t *testing.T) {
 func TestExecuteDoesNotCacheWhenEnvironmentChanged(t *testing.T) {
 	var env *testEnv
 	exec := &fakeExecutor{fn: func(context.Context, execution.Request) (execution.Outcome, error) {
-		env.environments.SetHostFingerprint("host:after")
+		env.environments.SetFingerprint(environment.HostName, "host:after")
 		return execution.Outcome{Result: &repb.ActionResult{ExitCode: 0, ExecutionMetadata: &repb.ExecutedActionMetadata{Worker: "w"}}}, nil
 	}}
 	env = newTestEnv(t, withExecutor(exec))
