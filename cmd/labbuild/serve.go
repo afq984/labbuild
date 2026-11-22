@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 
 	"google.golang.org/grpc"
@@ -33,10 +34,10 @@ const (
 	defaultActionTimeout = 10 * time.Minute
 	maxActionTimeout     = time.Hour
 
-	// hostFingerprintInterval is how often the host is fingerprinted again.
-	// The walk takes seconds, so this keeps its cost negligible, while a
-	// host update is noticed within minutes.
-	hostFingerprintInterval = 5 * time.Minute
+	// fingerprintInterval is how often the host and the root filesystems
+	// are fingerprinted again. The walk takes seconds, so this keeps its
+	// cost negligible, while a host update is noticed within minutes.
+	fingerprintInterval = 5 * time.Minute
 
 	// actionPids limits the processes and threads of one action. Threads
 	// count, and rustc and Chrome use hundreds, so this only stops runaway
@@ -55,6 +56,12 @@ type serveConfig struct {
 	tokenFile string
 	jobs      int
 	verbose   bool
+
+	// rootfs lists the root filesystem environments. defaultRootfs names
+	// the one that actions without container-image run in; empty means
+	// the host.
+	rootfs        rootfsFlag
+	defaultRootfs string
 
 	// Memory limits in bytes of one action and of all actions together.
 	// Zero means the default percentage of physical memory.
@@ -90,9 +97,11 @@ func parseServeFlags(args []string, stderr io.Writer) (serveConfig, int, bool) {
 	fs.IntVar(&cfg.jobs, "jobs", runtime.NumCPU(), "number of actions that may run at once")
 	fs.Var(&cfg.actionMemory, "action-memory", "memory limit of one action, such as 16G or 512M (default 25% of physical memory)")
 	fs.Var(&cfg.totalActionMemory, "total-action-memory", "memory limit of all actions together (default 90% of physical memory)")
+	fs.Var(&cfg.rootfs, "rootfs", "root filesystem `NAME=DIR`: actions with the platform property container-image=NAME run on the unpacked root filesystem in DIR, an absolute path (repeatable)")
+	fs.StringVar(&cfg.defaultRootfs, "default-rootfs", "", "`NAME` of the --rootfs that actions without container-image run on (default: the host)")
 	fs.BoolVar(&cfg.verbose, "verbose", false, "log each RPC at debug level")
 	fs.Usage = func() {
-		fmt.Fprintln(stderr, "Usage: labbuild serve --listen <addr> --data-dir <dir> --token-file <file> [--jobs <n>] [--action-memory <size>] [--total-action-memory <size>] [--verbose]")
+		fmt.Fprintln(stderr, "Usage: labbuild serve --listen <addr> --data-dir <dir> --token-file <file> [--jobs <n>] [--action-memory <size>] [--total-action-memory <size>] [--rootfs <name>=<dir>]... [--default-rootfs <name>] [--verbose]")
 		fmt.Fprintln(stderr)
 		fmt.Fprintln(stderr, "Serves the Remote Execution API cache and execution over plain TCP (TLS is not supported yet).")
 		fmt.Fprintln(stderr)
@@ -186,15 +195,14 @@ func newGRPCServer(ctx context.Context, cfg serveConfig, logger *slog.Logger) (*
 		return nil, nil, err
 	}
 
-	start := time.Now()
-	hostFingerprint, err := environment.HostFingerprint(ctx)
-	if err != nil {
-		return nil, nil, fmt.Errorf("fingerprint the host: %w", err)
-	}
-	logger.Info("fingerprinted the host", "fingerprint", hostFingerprint, "duration", time.Since(start))
-	environments := environment.NewSet(hostFingerprint)
+	// lifetime ends when the server has stopped handling requests: it stops
+	// the fingerprint watcher and the executions that outlived their RPC.
 	lifetime, cancel := context.WithCancel(ctx)
-	go watchHostFingerprint(lifetime, environments, hostFingerprintInterval, environment.HostFingerprint, logger)
+	environments, err := newEnvironments(lifetime, cfg, logger)
+	if err != nil {
+		cancel()
+		return nil, nil, err
+	}
 
 	opts := append(server.ServerOptions(),
 		grpc.WaitForHandlers(true),
@@ -253,11 +261,95 @@ func tryOpenCgroups(cfg serveConfig) (*cgroup.Root, int64, error) {
 	return root, actionMemory, nil
 }
 
-// watchHostFingerprint recomputes the host's fingerprint every interval until
-// ctx is cancelled, and updates environments when it changed. A failed
-// recomputation keeps the previous fingerprint; the next one tries again.
-func watchHostFingerprint(ctx context.Context, environments *environment.Set, interval time.Duration,
-	fingerprint func(context.Context) (string, error), logger *slog.Logger) {
+// A rootfs is a root filesystem environment given with --rootfs.
+type rootfs struct {
+	name, dir string
+}
+
+// rootfsFlag collects the values of the repeatable --rootfs flag.
+type rootfsFlag []rootfs
+
+func (f *rootfsFlag) String() string {
+	var values []string
+	for _, r := range *f {
+		values = append(values, r.name+"="+r.dir)
+	}
+	return strings.Join(values, " ")
+}
+
+// Set parses NAME=DIR. The name ends at the first "=": the likely names,
+// image references, contain none. Whether the names are unique is up to
+// environment.Set.
+func (f *rootfsFlag) Set(value string) error {
+	name, dir, ok := strings.Cut(value, "=")
+	if !ok || name == "" {
+		return errors.New("want NAME=DIR")
+	}
+	if !filepath.IsAbs(dir) {
+		return fmt.Errorf("%q is not an absolute path", dir)
+	}
+	dir = filepath.Clean(dir)
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("%s is not a directory", dir)
+	}
+	*f = append(*f, rootfs{name: name, dir: dir})
+	return nil
+}
+
+// newEnvironments fingerprints the host and the root filesystems, and keeps
+// their fingerprints current until ctx is cancelled.
+func newEnvironments(ctx context.Context, cfg serveConfig, logger *slog.Logger) (*environment.Set, error) {
+	start := time.Now()
+	hostFingerprint, err := environment.HostFingerprint(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("fingerprint the host: %w", err)
+	}
+	logger.Info("fingerprinted the host", "fingerprint", hostFingerprint, "duration", time.Since(start))
+	environments := environment.NewSet(hostFingerprint)
+	watched := []watchedEnvironment{{name: environment.HostName, fingerprint: environment.HostFingerprint}}
+
+	for _, root := range cfg.rootfs {
+		fingerprint := func(ctx context.Context) (string, error) {
+			return environment.RootFingerprint(ctx, root.dir)
+		}
+		start := time.Now()
+		fp, err := fingerprint(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("fingerprint root filesystem %q: %w", root.name, err)
+		}
+		if err := environments.AddRoot(root.name, root.dir, fp); err != nil {
+			return nil, err
+		}
+		logger.Info("fingerprinted a root filesystem", "environment", root.name, "dir", root.dir, "fingerprint", fp, "duration", time.Since(start))
+		watched = append(watched, watchedEnvironment{name: root.name, fingerprint: fingerprint})
+	}
+	if cfg.defaultRootfs != "" {
+		if err := environments.SetDefault(cfg.defaultRootfs); err != nil {
+			return nil, fmt.Errorf("--default-rootfs: %w", err)
+		}
+		logger.Info("actions without container-image run in a root filesystem", "environment", cfg.defaultRootfs)
+	}
+
+	go watchFingerprints(ctx, environments, fingerprintInterval, watched, logger)
+	return environments, nil
+}
+
+// A watchedEnvironment is an environment and how to fingerprint it.
+type watchedEnvironment struct {
+	name        string
+	fingerprint func(context.Context) (string, error)
+}
+
+// watchFingerprints recomputes the fingerprints of the environments every
+// interval until ctx is cancelled, one environment after the other, and
+// updates environments when one changed. A failed recomputation keeps the
+// previous fingerprint; the next one tries again.
+func watchFingerprints(ctx context.Context, environments *environment.Set, interval time.Duration,
+	watched []watchedEnvironment, logger *slog.Logger) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -266,24 +358,32 @@ func watchHostFingerprint(ctx context.Context, environments *environment.Set, in
 			return
 		case <-ticker.C:
 		}
-		start := time.Now()
-		next, err := fingerprint(ctx)
-		if err != nil {
-			if ctx.Err() == nil {
-				logger.Error("cannot fingerprint the host; keeping the previous fingerprint", "err", err)
-			}
-			continue
+		for _, env := range watched {
+			refreshFingerprint(ctx, environments, env, logger)
 		}
-		previous, _ := environments.Fingerprint(environment.HostName)
-		if next == previous {
-			continue
-		}
-		if err := environments.SetFingerprint(environment.HostName, next); err != nil {
-			logger.Error("cannot update the host fingerprint", "err", err)
-			continue
-		}
-		logger.Info("the host changed", "fingerprint", next, "previous", previous, "duration", time.Since(start))
 	}
+}
+
+// refreshFingerprint fingerprints one environment again, and records and
+// logs the new fingerprint if it changed.
+func refreshFingerprint(ctx context.Context, environments *environment.Set, env watchedEnvironment, logger *slog.Logger) {
+	start := time.Now()
+	next, err := env.fingerprint(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			logger.Error("cannot fingerprint an environment; keeping the previous fingerprint", "environment", env.name, "err", err)
+		}
+		return
+	}
+	previous, _ := environments.Fingerprint(env.name)
+	if next == previous {
+		return
+	}
+	if err := environments.SetFingerprint(env.name, next); err != nil {
+		logger.Error("cannot update a fingerprint", "environment", env.name, "err", err)
+		return
+	}
+	logger.Info("an environment changed", "environment", env.name, "fingerprint", next, "previous", previous, "duration", time.Since(start))
 }
 
 func serveListener(ctx context.Context, lis net.Listener, grpcServer *grpc.Server, dataDir string, logger *slog.Logger) error {

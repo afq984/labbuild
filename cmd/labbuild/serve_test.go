@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -22,6 +24,7 @@ import (
 	"google.golang.org/grpc/test/bufconn"
 
 	"github.com/afq984/labbuild/internal/environment"
+	"github.com/afq984/labbuild/internal/sandbox"
 )
 
 func TestSubcommandDispatch(t *testing.T) {
@@ -156,43 +159,112 @@ func (b *syncBuffer) String() string {
 	return b.buf.String()
 }
 
-func TestWatchHostFingerprint(t *testing.T) {
+func TestWatchFingerprints(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	environments := environment.NewSet("host:a")
-	current := func() string {
-		fp, _ := environments.Fingerprint(environment.HostName)
-		return fp
+	if err := environments.AddRoot("debian", "/roots/debian", "rootfs:a"); err != nil {
+		t.Fatal(err)
+	}
+	check := func(round int, wantHost, wantRoot string) {
+		t.Helper()
+		host, _ := environments.Fingerprint(environment.HostName)
+		root, _ := environments.Fingerprint("debian")
+		if host != wantHost || root != wantRoot {
+			t.Errorf("before round %d: fingerprints %q, %q; want %q, %q", round, host, root, wantHost, wantRoot)
+		}
 	}
 
-	// Each call checks what the previous one led to, so no waiting is needed.
-	calls := 0
-	fingerprint := func(context.Context) (string, error) {
-		calls++
-		switch calls {
+	// Each round fingerprints the host and then the root, so each call
+	// checks what the previous round led to and no waiting is needed.
+	rounds := 0
+	host := func(context.Context) (string, error) {
+		rounds++
+		switch rounds {
 		case 1:
 			return "", errors.New("cannot read the host")
 		case 2:
-			if got := current(); got != "host:a" {
-				t.Errorf("after a failure the fingerprint is %q, want host:a", got)
-			}
+			check(2, "host:a", "rootfs:b")
 			return "host:b", nil
 		default:
-			if got := current(); got != "host:b" {
-				t.Errorf("after a change the fingerprint is %q, want host:b", got)
-			}
+			check(3, "host:b", "rootfs:b")
 			cancel()
 			return "host:b", nil
 		}
 	}
+	root := func(context.Context) (string, error) {
+		if rounds == 2 {
+			return "", errors.New("cannot read the root")
+		}
+		return "rootfs:b", nil
+	}
 
+	var logs syncBuffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		watchHostFingerprint(ctx, environments, time.Millisecond, fingerprint, slog.New(slog.DiscardHandler))
+		watchFingerprints(ctx, environments, time.Millisecond, []watchedEnvironment{
+			{name: environment.HostName, fingerprint: host},
+			{name: "debian", fingerprint: root},
+		}, logger)
 	}()
 	<-done
-	if calls != 3 {
-		t.Errorf("fingerprinted %d times, want 3", calls)
+	if rounds != 3 {
+		t.Errorf("fingerprinted the host %d times, want 3", rounds)
+	}
+	for _, want := range []string{
+		`msg="an environment changed" environment=debian fingerprint=rootfs:b previous=rootfs:a`,
+		`msg="an environment changed" environment=host fingerprint=host:b previous=host:a`,
+		`environment=host err="cannot read the host"`,
+		`environment=debian err="cannot read the root"`,
+	} {
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("logs do not contain %q:\n%s", want, logs.String())
+		}
+	}
+}
+
+func TestRootfsFlags(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "file")
+	if err := os.WriteFile(file, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Fatal(err)
+	}
+	required := []string{"--data-dir", "data", "--token-file", "token"}
+
+	args := slices.Concat(required, []string{"--rootfs", "docker.io/library/debian:13-slim=" + dir + "/",
+		"--rootfs", "other=" + dir, "--default-rootfs", "other"})
+	cfg, _, ok := parseServeFlags(args, io.Discard)
+	want := rootfsFlag{{"docker.io/library/debian:13-slim", dir}, {"other", dir}}
+	if !ok || !slices.Equal(cfg.rootfs, want) || cfg.defaultRootfs != "other" {
+		t.Errorf("parsed %+v, %q, %v; want %+v, other", cfg.rootfs, cfg.defaultRootfs, ok, want)
+	}
+
+	for _, value := range []string{"", "name", "=" + dir, "name=relative/dir", "name=" + file, "name=" + link, "name=" + filepath.Join(dir, "absent")} {
+		var stderr bytes.Buffer
+		if _, code, ok := parseServeFlags(slices.Concat(required, []string{"--rootfs", value}), &stderr); ok || code != 2 {
+			t.Errorf("--rootfs %q was accepted", value)
+		}
+	}
+}
+
+func TestNewEnvironments(t *testing.T) {
+	dir := t.TempDir()
+	cfg := serveConfig{rootfs: rootfsFlag{{"debian", dir}}, defaultRootfs: "debian"}
+	environments, err := newEnvironments(t.Context(), cfg, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	env, err := environments.Resolve(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if env.Name != "debian" || env.Root != sandbox.Root(dir) || !strings.HasPrefix(env.Fingerprint, "rootfs:") {
+		t.Errorf("the default environment is %+v, want the root filesystem debian on %s", env, dir)
 	}
 }

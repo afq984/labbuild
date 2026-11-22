@@ -2,7 +2,7 @@
 
 labbuild's central promise is that **a bad output is only reachable from a bad
 input**. If the action cache says that action `A` produced output `O`, then `O`
-came from executing `A`, in isolation, in the environment that `A` names.
+came from executing `A`, in isolation, in the environment that `A` selects.
 
 "Input" here means everything the action digest covers: the command, the input
 files, and the platform properties that select an execution environment. If any
@@ -64,26 +64,40 @@ The action cache is keyed by the action digest, which the client computes.
 but is not part of the action must be accounted for by labbuild.
 
 - Every action resolves, through its platform properties, to exactly one
-  configured environment. Unknown platform properties are rejected rather than
-  ignored.
+  configured environment: the root filesystem environment that its
+  `container-image` property names, or the default environment if it has no
+  such property. The default is the host environment, unless the administrator
+  makes a root filesystem environment the default. Unknown platform properties
+  and unknown `container-image` names are rejected rather than ignored.
 - Each environment has a **fingerprint** covering everything the worker
-  contributes to the execution: the root filesystem's content digest, the
+  contributes to the execution: the contents of the root filesystem, the
   runner's version, the OS and architecture, and the GPU driver version when the
   action uses a GPU.
-- Each action cache entry records the fingerprint it was produced under. A
-  lookup whose environment now has a different fingerprint is a cache miss.
-- Environments are referenced by content digest, never by a mutable name such
-  as a container image tag.
-- The host environment, which runs actions on the host's own `/usr`, `/bin`,
-  `/lib`, `/lib64` and `/etc`, has no content digest. Its fingerprint is a hash
-  of the metadata of everything below those directories (type, permissions,
-  size, modification and change time, symlink targets), plus the sandbox
-  version, Bubblewrap's version, the OS, architecture, kernel release and CPU
-  (vendor, model, stepping and feature flags, because compilers can emit code
-  for the CPU they run on). The change time cannot be set by unprivileged
-  programs, so any change to a file alters it. labbuild computes the
-  fingerprint at startup and every five minutes, so it survives restarts but
-  follows a package update. A result is cached only if the fingerprint is
+- Each action cache entry records the environment and the fingerprint it was
+  produced under. A lookup resolves the action's platform again, from the
+  `Action` in the CAS, and is a cache miss unless the action now selects the
+  same environment and that environment still has the recorded fingerprint.
+  Checking the recorded environment alone would not do: when the administrator
+  changes the default, an action without `container-image` must not get what it
+  produced on the old default, even if that environment still exists unchanged.
+- The names of root filesystem environments are chosen by the administrator,
+  for example the reference of the image a root filesystem was exported from,
+  and a name can be remapped to another directory. A name only selects an
+  environment. What ties a cached result to the content of a root filesystem is
+  the fingerprint, which changes when the name is remapped.
+- The host environment runs actions on the host's own `/usr`, `/bin`, `/lib`,
+  `/lib64` and `/etc`. A root filesystem environment runs them on a directory
+  that the administrator prepared, for example by exporting a container image.
+  Neither has a content digest. Instead, the fingerprint of each is a hash of
+  the metadata of everything below its directories (type, permissions, size,
+  modification and change time, symlink targets), plus the sandbox version,
+  Bubblewrap's version, the OS, architecture, kernel release and CPU (vendor,
+  model, stepping and feature flags, because compilers can emit code for the CPU
+  they run on). A root filesystem environment shares the kernel and the CPU with
+  the host. The change time cannot be set by unprivileged programs, so any
+  change to a file alters it. labbuild computes the fingerprints at startup and
+  every five minutes, so they survive restarts but follow a package update or a
+  change to a root filesystem. A result is cached only if the fingerprint is
   unchanged since its execution started.
 
 ### 4. Actions are isolated from each other and from the worker
@@ -143,9 +157,10 @@ keep the promise intact without hosts having to trust each other:
 - **Nondeterministic actions.** If an action can produce different outputs from
   the same inputs, whichever result was produced first is cached. Executing with
   `skip_cache_lookup` replaces it with a fresh result.
-- **Host updates.** The host fingerprint is refreshed periodically, so an
-  update that lands between two checks can be attributed to the old
-  fingerprint until the next check. Stop labbuild while updating the host, or
-  restart it right after.
+- **Host and root filesystem updates.** Fingerprints are refreshed
+  periodically, so an update that lands between two checks can be attributed
+  to the old fingerprint until the next check. Stop labbuild while updating
+  the host, or restart it right after. Update a root filesystem by preparing a
+  new directory and restarting labbuild with the name pointing to it.
 - **GPUs** are shared hardware. The GPU driver is host state; it is covered by
   the environment fingerprint, but GPU computations are often nondeterministic.
