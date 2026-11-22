@@ -71,11 +71,11 @@ func TestServeListenerAuthLoggingAndShutdown(t *testing.T) {
 	}
 	serveCtx, cancelServe := context.WithCancel(t.Context())
 	defer cancelServe()
-	grpcServer, closeUploads, err := newGRPCServer(serveCtx, cfg, logger)
+	grpcServer, closeServer, err := newGRPCServer(serveCtx, cfg, logger)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer closeUploads()
+	defer closeServer()
 
 	lis := bufconn.Listen(1 << 20)
 	done := make(chan error, 1)
@@ -125,6 +125,7 @@ func TestServeListenerAuthLoggingAndShutdown(t *testing.T) {
 	logs := logBuf.String()
 	for _, want := range []string{
 		"msg=listening",
+		"msg=\"recovered unsynced CAS blobs\" kept=0 removed=0",
 		"data_dir=",
 		"GetCapabilities",
 		"code=Unauthenticated",

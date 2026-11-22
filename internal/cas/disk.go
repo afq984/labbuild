@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 
 	"github.com/afq984/labbuild/internal/digest"
@@ -17,22 +19,37 @@ import (
 
 // DiskStore is a Store that keeps immutable blob files on the local filesystem.
 type DiskStore struct {
-	blobs string
-	tmp   string
+	blobs    string
+	unsynced string
+	tmp      string
 
+	// Serialize staging repairs and coordinate publication with removal of
+	// staged names. Readers use the order in blobPaths and need no lock.
 	publishMu sync.Mutex
+	flushMu   sync.Mutex
+	stop      chan struct{}
+	done      chan struct{}
+	closeOnce sync.Once
+	closeErr  error
 }
 
 var _ Store = (*DiskStore)(nil)
 
-// NewDiskStore creates the store directories and removes abandoned uploads.
+// NewDiskStore removes abandoned uploads, recovers staged blobs and starts the
+// background flusher. A nil logger uses slog.Default.
 // Open the directory once at startup, before starting any uploads to it.
-func NewDiskStore(dir string) (*DiskStore, error) {
-	s := &DiskStore{
-		blobs: filepath.Join(dir, "blobs", "sha256"),
-		tmp:   filepath.Join(dir, "tmp"),
+func NewDiskStore(dir string, logger *slog.Logger) (*DiskStore, error) {
+	if logger == nil {
+		logger = slog.Default()
 	}
-	for _, path := range []string{s.blobs, s.tmp} {
+	s := &DiskStore{
+		blobs:    filepath.Join(dir, "blobs", "sha256"),
+		unsynced: filepath.Join(dir, "unsynced", "sha256"),
+		tmp:      filepath.Join(dir, "tmp"),
+		stop:     make(chan struct{}),
+		done:     make(chan struct{}),
+	}
+	for _, path := range []string{s.blobs, s.unsynced, s.tmp} {
 		if err := os.MkdirAll(path, 0o755); err != nil {
 			return nil, fmt.Errorf("create CAS directory: %w", err)
 		}
@@ -49,6 +66,12 @@ func NewDiskStore(dir string) (*DiskStore, error) {
 			return nil, fmt.Errorf("remove abandoned CAS upload: %w", err)
 		}
 	}
+	kept, removed, err := s.persistPending(true)
+	if err != nil {
+		return nil, fmt.Errorf("recover unsynced CAS blobs: %w", err)
+	}
+	logger.Info("recovered unsynced CAS blobs", "kept", kept, "removed", removed)
+	go s.flushInBackground(logger)
 	return s, nil
 }
 
@@ -66,7 +89,11 @@ func (s *DiskStore) FindMissing(ctx context.Context, ds []digest.Digest) ([]dige
 			missing = append(missing, d)
 			continue
 		}
-		present, err := blobFileMatches(s.blobPath(d), d)
+		staged, persisted := s.blobPaths(d)
+		present, err := blobFileMatches(staged, d)
+		if err == nil && !present {
+			present, err = blobFileMatches(persisted, d)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -97,11 +124,28 @@ func (s *DiskStore) blobPath(d digest.Digest) string {
 	return filepath.Join(s.blobs, hash[:2], hash)
 }
 
+func (s *DiskStore) stagedPath(d digest.Digest) string {
+	hash := d.Hash()
+	// Keep the claimed size so recovery can verify the whole digest.
+	return filepath.Join(s.unsynced, hash[:2], hash+"-"+strconv.FormatInt(d.Size(), 10))
+}
+
+// Look in unsynced before blobs. Promotion installs the blob in blobs before
+// removing it from unsynced, so a lookup cannot miss a blob that moves between
+// the two checks (which clients would see as a lost input).
+func (s *DiskStore) blobPaths(d digest.Digest) (staged, persisted string) {
+	return s.stagedPath(d), s.blobPath(d)
+}
+
 func (s *DiskStore) openBlob(d digest.Digest) (*os.File, error) {
 	if d.Hash() == "" {
 		return nil, fmt.Errorf("%v: %w", d, ErrNotFound)
 	}
-	f, err := openBlobFile(s.blobPath(d), d)
+	staged, persisted := s.blobPaths(d)
+	f, err := openBlobFile(staged, d)
+	if errors.Is(err, fs.ErrNotExist) {
+		f, err = openBlobFile(persisted, d)
+	}
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, fmt.Errorf("%v: %w", d, ErrNotFound)
 	}
@@ -205,35 +249,31 @@ func (s *DiskStore) putFile(ctx context.Context, src *os.File, cloneFile func(ds
 }
 
 func (s *DiskStore) publishBlob(ctx context.Context, d digest.Digest, f *os.File) error {
-	path := s.blobPath(d)
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return fmt.Errorf("create shard for blob %v: %w", d, err)
-	}
 	if err := f.Chmod(0o444); err != nil {
 		return fmt.Errorf("set mode for blob %v: %w", d, err)
-	}
-	// Sync the contents before a crash can leave a published name behind.
-	if err := f.Sync(); err != nil {
-		return fmt.Errorf("sync blob %v: %w", d, err)
 	}
 	if err := f.Close(); err != nil {
 		return fmt.Errorf("close blob %v: %w", d, err)
 	}
-	// Keep another writer from repairing the destination between checking
-	// it and replacing it.
 	s.publishMu.Lock()
 	defer s.publishMu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	// A promotion cannot unlink the staged file between this check and
+	// the link below, which would let a duplicate publish a different inode.
+	if present, err := blobFileMatches(s.blobPath(d), d); present || err != nil {
+		return err
+	}
+	path := s.stagedPath(d)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return fmt.Errorf("create shard for blob %v: %w", d, err)
+	}
 	replace, err := linkBlob(f.Name(), path, d)
 	if err != nil || !replace {
 		return err
 	}
-	if err := os.Rename(f.Name(), path); err != nil {
-		return fmt.Errorf("replace invalid blob %v: %w", d, err)
-	}
-	return nil
+	return renameBlob(f.Name(), path, d)
 }
 
 func blobFileMatches(path string, d digest.Digest) (bool, error) {
@@ -257,6 +297,13 @@ func linkBlob(src, dst string, d digest.Digest) (replace bool, err error) {
 		return false, fmt.Errorf("publish blob %v: %w", d, err)
 	}
 	return false, nil
+}
+
+func renameBlob(src, dst string, d digest.Digest) error {
+	if err := os.Rename(src, dst); err != nil {
+		return fmt.Errorf("replace invalid blob %v: %w", d, err)
+	}
+	return nil
 }
 
 func writeVerifiedBlob(dst io.Writer, d digest.Digest, src io.Reader) error {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"sync"
 
 	repb "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
@@ -33,6 +34,7 @@ type executionServer struct {
 	operations   *operations
 	lifetime     context.Context
 	logger       *slog.Logger
+	running      sync.WaitGroup
 }
 
 func (s *executionServer) Execute(req *repb.ExecuteRequest, stream repb.Execution_ExecuteServer) error {
@@ -62,7 +64,9 @@ func (s *executionServer) Execute(req *repb.ExecuteRequest, stream repb.Executio
 	}
 
 	op := s.operations.start(actionDigest.Proto())
-	go s.run(op, req, execution.Request{ActionDigest: actionDigest, Action: action, Environment: env})
+	s.running.Go(func() {
+		s.run(op, req, execution.Request{ActionDigest: actionDigest, Action: action, Environment: env})
+	})
 	// The client sees the operation running even if it is already done by
 	// now.
 	if err := stream.Send(op.initial); err != nil {

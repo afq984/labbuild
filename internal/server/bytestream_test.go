@@ -437,10 +437,15 @@ func TestResumeWrite(t *testing.T) {
 		}
 		t.Run(caseName, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				store, err := cas.NewDiskStore(t.TempDir())
+				store, err := cas.NewDiskStore(t.TempDir(), nil)
 				if err != nil {
 					t.Fatal(err)
 				}
+				t.Cleanup(func() {
+					if err := store.Close(); err != nil {
+						t.Error(err)
+					}
+				})
 				env := newTestEnv(t, func(c *Config) { c.Blobs = store })
 				data := patterned(3000)
 				d := digest.OfBytes(data)
@@ -481,10 +486,15 @@ func TestResumeWrite(t *testing.T) {
 
 func TestResumeWriteZstd(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		store, err := cas.NewDiskStore(t.TempDir())
+		store, err := cas.NewDiskStore(t.TempDir(), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() {
+			if err := store.Close(); err != nil {
+				t.Error(err)
+			}
+		})
 		env := newTestEnv(t, func(c *Config) { c.Blobs = store })
 		data := patterned(3*readChunkSize + 100)
 		d := digest.OfBytes(data)
@@ -583,10 +593,15 @@ func TestParkedUploadCleanup(t *testing.T) {
 		t.Run(reason, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				dir := t.TempDir()
-				store, err := cas.NewDiskStore(dir)
+				store, err := cas.NewDiskStore(dir, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
+				t.Cleanup(func() {
+					if err := store.Close(); err != nil {
+						t.Error(err)
+					}
+				})
 				env := newTestEnv(t, func(c *Config) {
 					c.Blobs = store
 					c.uploadIdleTime = idle

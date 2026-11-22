@@ -51,8 +51,11 @@ about the rejected uploads.
 ### 2. Every CAS write is verified
 
 Every path that adds a blob to the CAS hashes the received bytes and rejects the
-write if they do not match the claimed digest. A blob becomes visible only after
-it has been verified. SHA-256 is the only supported digest function for now.
+write if they do not match the claimed digest. A blob becomes visible once it
+has been verified. The disk store makes it durable shortly after. After an
+unclean shutdown, blobs that were still awaiting persistence are verified again
+before use. A valid published blob is never replaced. SHA-256 is the only
+supported digest function for now.
 
 ### 3. The execution environment is part of the cache key
 

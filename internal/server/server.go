@@ -82,8 +82,9 @@ type Config struct {
 	uploadIdleTime time.Duration // overrides the default in tests
 }
 
-// Register registers the services on s. Call the returned function when s
-// stops to abort unfinished uploads and wait for their cleanup.
+// Register registers the services on s. Call the returned function after
+// stopping the RPC handlers and cancelling cfg.Lifetime. It aborts unfinished
+// uploads and waits for them and any detached executions to finish.
 func Register(s *grpc.Server, cfg Config) func() {
 	cache := &resultCache{blobs: cfg.Blobs, results: cfg.Results, environments: cfg.Environments}
 	uploads := newUploadRegistry(cfg.Lifetime, cfg.uploadIdleTime)
@@ -92,7 +93,12 @@ func Register(s *grpc.Server, cfg Config) func() {
 	bytestream.RegisterByteStreamServer(s, &byteStreamServer{blobs: cfg.Blobs, uploads: uploads})
 	repb.RegisterActionCacheServer(s, &actionCacheServer{cache: cache})
 	if cfg.Executor != nil {
-		repb.RegisterExecutionServer(s, newExecutionServer(cfg, cache))
+		execution := newExecutionServer(cfg, cache)
+		repb.RegisterExecutionServer(s, execution)
+		return func() {
+			uploads.close()
+			execution.running.Wait()
+		}
 	}
 	return uploads.close
 }

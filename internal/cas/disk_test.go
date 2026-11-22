@@ -3,6 +3,7 @@ package cas
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 
 	"github.com/afq984/labbuild/internal/digest"
 )
@@ -24,10 +26,7 @@ func TestDiskStoreRoundTrip(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(tmp, "abandoned"), []byte("partial upload"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	s, err := NewDiskStore(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
+	s := openTestDiskStore(t, dir)
 	checkNoDiskUploads(t, dir)
 	ctx := t.Context()
 	d := digest.OfBytes([]byte("hello"))
@@ -42,12 +41,12 @@ func TestDiskStoreRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkNoDiskUploads(t, dir)
-	checkFileMode(t, diskBlobPath(dir, d), 0o444)
-
-	s, err = NewDiskStore(dir)
-	if err != nil {
+	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
+	checkFileMode(t, diskBlobPath(dir, d), 0o444)
+
+	s = openTestDiskStore(t, dir)
 	checkMissingDiskBlobs(t, s, []digest.Digest{d}, nil)
 	r, err := s.Open(ctx, d)
 	if err != nil {
@@ -105,90 +104,267 @@ func TestDiskStoreConcurrentPuts(t *testing.T) {
 }
 
 func TestDiskStoreKeepsExistingBlob(t *testing.T) {
-	s, dir := newTestDiskStore(t)
-	ctx := t.Context()
-	const content = "hello"
-	d := digest.OfBytes([]byte(content))
-	if err := s.Put(ctx, d, strings.NewReader(content)); err != nil {
-		t.Fatal(err)
-	}
-	path := diskBlobPath(dir, d)
-	original, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := s.Put(ctx, d, strings.NewReader(content)); err != nil {
-		t.Fatal(err)
-	}
-	checkSameDiskFile(t, path, original)
-	checkNoDiskUploads(t, dir)
+	synctest.Test(t, func(t *testing.T) {
+		s, dir := newTestDiskStore(t)
+		ctx := t.Context()
+		const content = "hello"
+		d := digest.OfBytes([]byte(content))
+		if err := s.Put(ctx, d, strings.NewReader(content)); err != nil {
+			t.Fatal(err)
+		}
+		staged, persisted := s.blobPaths(d)
+		original, err := os.Stat(staged)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f := openDiskTestInput(t, content)
+		for _, path := range []string{staged, persisted} {
+			if err := s.Put(ctx, d, strings.NewReader(content)); err != nil {
+				t.Fatal(err)
+			}
+			checkSameDiskFile(t, path, original)
+			checkNoDiskUploads(t, dir)
+			if got, err := s.PutFile(ctx, f); err != nil || got != d {
+				t.Fatalf("PutFile = %v, %v, want %v", got, err, d)
+			}
+			checkSameDiskFile(t, path, original)
+			checkNoDiskUploads(t, dir)
+			if err := s.flush(); err != nil {
+				t.Fatal(err)
+			}
+			checkDiskFileAbsent(t, staged)
+		}
+	})
+}
 
-	src := filepath.Join(t.TempDir(), "output")
-	if err := os.WriteFile(src, []byte(content), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	f, err := os.Open(src)
+func TestDiskStoreVisibleBeforeFlush(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, _ := newTestDiskStore(t)
+		const uploaded = "uploaded"
+		d := digest.OfBytes([]byte(uploaded))
+		if err := s.Put(t.Context(), d, strings.NewReader(uploaded)); err != nil {
+			t.Fatal(err)
+		}
+		const output = "output"
+		f := openDiskTestInput(t, output)
+		got, err := s.PutFile(t.Context(), f)
+		if want := digest.OfBytes([]byte(output)); err != nil || got != want {
+			t.Fatalf("PutFile = %v, %v, want %v", got, err, want)
+		}
+
+		for _, blob := range []struct {
+			d       digest.Digest
+			content string
+		}{{d, uploaded}, {got, output}} {
+			checkDiskFileAbsent(t, s.blobPath(blob.d))
+			checkMissingDiskBlobs(t, s, []digest.Digest{blob.d}, nil)
+			checkDiskBlob(t, s, blob.d, blob.content)
+			dst := filepath.Join(t.TempDir(), "clone")
+			if err := s.Clone(t.Context(), blob.d, dst, true); err != nil {
+				t.Fatal(err)
+			}
+			checkIndependentClone(t, s, blob.d, dst, 0o555, blob.content)
+		}
+
+		if err := s.flush(); err != nil {
+			t.Fatal(err)
+		}
+		for _, d := range []digest.Digest{d, got} {
+			checkFileMode(t, s.blobPath(d), 0o444)
+			checkDiskFileAbsent(t, s.stagedPath(d))
+		}
+	})
+}
+
+func TestDiskStoreRecoversStagedBlobs(t *testing.T) {
+	dir := t.TempDir()
+	staging := &DiskStore{unsynced: filepath.Join(dir, "unsynced", "sha256")}
+	const valid = "verified content"
+	wrongSize, err := digest.New(digest.OfBytes([]byte(valid)).Hash(), int64(len(valid))+1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close()
-	if got, err := s.PutFile(ctx, f); err != nil || got != d {
-		t.Fatalf("PutFile = %v, %v, want %v", got, err, d)
+	validDigest := digest.OfBytes([]byte(valid))
+	corrupt := digest.OfBytes([]byte("hello"))
+	truncated := digest.OfBytes([]byte("longer"))
+	for _, blob := range []struct {
+		d       digest.Digest
+		content string
+	}{{validDigest, valid}, {corrupt, "jello"}, {truncated, "long"}, {wrongSize, valid}} {
+		path := staging.stagedPath(blob.d)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(blob.content), 0o444); err != nil {
+			t.Fatal(err)
+		}
 	}
-	checkSameDiskFile(t, path, original)
-	checkNoDiskUploads(t, dir)
+	s := openTestDiskStore(t, dir)
+	checkDiskBlob(t, s, validDigest, valid)
+	checkFileMode(t, s.blobPath(validDigest), 0o444)
+	bad := []digest.Digest{corrupt, truncated, wrongSize}
+	checkMissingDiskBlobs(t, s, bad, bad)
+	for _, d := range []digest.Digest{corrupt, truncated} {
+		checkDiskFileAbsent(t, s.blobPath(d))
+	}
+	if entries, err := os.ReadDir(s.unsynced); err != nil || len(entries) != 0 {
+		t.Fatalf("staging directory = %v, %v, want no entries", entries, err)
+	}
+}
+
+func TestDiskStoreClosePersistsPendingBlobs(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, _ := newTestDiskStore(t)
+		const content = "pending"
+		d := digest.OfBytes([]byte(content))
+		if err := s.Put(t.Context(), d, strings.NewReader(content)); err != nil {
+			t.Fatal(err)
+		}
+		checkDiskFileAbsent(t, s.blobPath(d))
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		checkFileMode(t, s.blobPath(d), 0o444)
+		checkDiskFileAbsent(t, s.stagedPath(d))
+	})
+}
+
+func TestDiskStoreConcurrentPutsLookupsAndFlushes(t *testing.T) {
+	s, _ := newTestDiskStore(t)
+	ctx := t.Context()
+	var ds []digest.Digest
+	for i := range 64 {
+		content := fmt.Sprintf("blob %d", i)
+		d := digest.OfBytes([]byte(content))
+		if err := s.Put(ctx, d, strings.NewReader(content)); err != nil {
+			t.Fatal(err)
+		}
+		ds = append(ds, d)
+	}
+
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	wg.Go(func() {
+		<-start
+		for i, d := range ds {
+			if err := s.Put(ctx, d, strings.NewReader(fmt.Sprintf("blob %d", i))); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+	})
+	wg.Go(func() {
+		<-start
+		for range 16 {
+			if err := s.flush(); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+	})
+	for range 4 {
+		wg.Go(func() {
+			<-start
+			for range 16 {
+				if missing, err := s.FindMissing(ctx, ds); err != nil || len(missing) != 0 {
+					t.Errorf("FindMissing = %v, %v, want no missing blobs", missing, err)
+					return
+				}
+				for _, d := range ds {
+					r, err := s.Open(ctx, d)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					r.Close()
+				}
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+	if err := s.flush(); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range ds {
+		checkDiskFileAbsent(t, s.stagedPath(d))
+	}
 }
 
 func TestDiskStoreWrongSize(t *testing.T) {
-	s, dir := newTestDiskStore(t)
-	d := digest.OfBytes([]byte("hello"))
-	path := diskBlobPath(dir, d)
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte("hell"), 0o444); err != nil {
-		t.Fatal(err)
-	}
-	checkMissingDiskBlobs(t, s, []digest.Digest{d}, []digest.Digest{d})
-	if r, err := s.Open(t.Context(), d); !errors.Is(err, ErrNotFound) {
-		if r != nil {
-			r.Close()
+	synctest.Test(t, func(t *testing.T) {
+		s, dir := newTestDiskStore(t)
+		d := digest.OfBytes([]byte("hello"))
+		staged, persisted := s.blobPaths(d)
+		for _, path := range []string{staged, persisted} {
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte("hell"), 0o444); err != nil {
+				t.Fatal(err)
+			}
 		}
-		t.Fatalf("Open with wrong size = %v, want ErrNotFound", err)
-	}
-	if err := s.Put(t.Context(), d, strings.NewReader("hello")); err != nil {
-		t.Fatal(err)
-	}
-	checkDiskBlob(t, s, d, "hello")
-	checkNoDiskUploads(t, dir)
+		checkMissingDiskBlobs(t, s, []digest.Digest{d}, []digest.Digest{d})
+		if r, err := s.Open(t.Context(), d); !errors.Is(err, ErrNotFound) {
+			if r != nil {
+				r.Close()
+			}
+			t.Fatalf("Open with wrong size = %v, want ErrNotFound", err)
+		}
+		if err := s.Put(t.Context(), d, strings.NewReader("hello")); err != nil {
+			t.Fatal(err)
+		}
+		checkDiskBlob(t, s, d, "hello")
+		original, err := os.Stat(staged)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.flush(); err != nil {
+			t.Fatal(err)
+		}
+		checkDiskFileAbsent(t, staged)
+		checkSameDiskFile(t, persisted, original)
+		checkDiskBlob(t, s, d, "hello")
+		checkNoDiskUploads(t, dir)
+	})
 }
 
 func TestDiskStoreWrongType(t *testing.T) {
-	s, dir := newTestDiskStore(t)
-	d := digest.OfBytes([]byte("hello"))
-	target := filepath.Join(dir, "other-file")
-	if err := os.WriteFile(target, []byte("jello"), 0o444); err != nil {
-		t.Fatal(err)
-	}
-	path := diskBlobPath(dir, d)
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(target, path); err != nil {
-		t.Fatal(err)
-	}
-	checkMissingDiskBlobs(t, s, []digest.Digest{d}, []digest.Digest{d})
-	if r, err := s.Open(t.Context(), d); !errors.Is(err, ErrNotFound) {
-		if r != nil {
-			r.Close()
+	synctest.Test(t, func(t *testing.T) {
+		s, dir := newTestDiskStore(t)
+		d := digest.OfBytes([]byte("hello"))
+		target := filepath.Join(dir, "other-file")
+		if err := os.WriteFile(target, []byte("jello"), 0o444); err != nil {
+			t.Fatal(err)
 		}
-		t.Fatalf("Open with a symlink at the blob path = %v, want ErrNotFound", err)
-	}
-	if err := s.Put(t.Context(), d, strings.NewReader("hello")); err != nil {
-		t.Fatal(err)
-	}
-	checkDiskBlob(t, s, d, "hello")
-	checkNoDiskUploads(t, dir)
+		staged, persisted := s.blobPaths(d)
+		for _, path := range []string{staged, persisted} {
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target, path); err != nil {
+				t.Fatal(err)
+			}
+		}
+		checkMissingDiskBlobs(t, s, []digest.Digest{d}, []digest.Digest{d})
+		if r, err := s.Open(t.Context(), d); !errors.Is(err, ErrNotFound) {
+			if r != nil {
+				r.Close()
+			}
+			t.Fatalf("Open with a symlink at the blob path = %v, want ErrNotFound", err)
+		}
+		f := openDiskTestInput(t, "hello")
+		if got, err := s.PutFile(t.Context(), f); err != nil || got != d {
+			t.Fatalf("PutFile = %v, %v, want %v", got, err, d)
+		}
+		checkDiskBlob(t, s, d, "hello")
+		if err := s.flush(); err != nil {
+			t.Fatal(err)
+		}
+		checkDiskFileAbsent(t, staged)
+		checkDiskBlob(t, s, d, "hello")
+		checkNoDiskUploads(t, dir)
+	})
 }
 
 func TestDiskStoreEmpty(t *testing.T) {
@@ -273,7 +449,7 @@ func TestDiskStorePutFile(t *testing.T) {
 				t.Fatalf("PutFile for existing blob = %v, %v, want %v", got, err, want)
 			}
 			checkDiskBlob(t, s, want, content)
-			checkFileMode(t, diskBlobPath(dir, want), 0o444)
+			checkStoredBlobMode(t, s, want)
 			checkNoDiskUploads(t, dir)
 		})
 	}
@@ -386,11 +562,35 @@ func TestDiskStoreCloneReflink(t *testing.T) {
 func newTestDiskStore(t *testing.T) (*DiskStore, string) {
 	t.Helper()
 	dir := t.TempDir()
-	s, err := NewDiskStore(dir)
+	return openTestDiskStore(t, dir), dir
+}
+
+func openTestDiskStore(t *testing.T, dir string) *DiskStore {
+	t.Helper()
+	s, err := NewDiskStore(dir, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return s, dir
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return s
+}
+
+func openDiskTestInput(t *testing.T, content string) *os.File {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "output")
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { f.Close() })
+	return f
 }
 
 func diskBlobPath(dir string, d digest.Digest) string {
@@ -446,6 +646,29 @@ func checkSameDiskFile(t *testing.T, path string, original fs.FileInfo) {
 	}
 }
 
+func checkDiskFileAbsent(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("stat %q = %v, want ErrNotExist", path, err)
+	}
+}
+
+func checkStoredBlobMode(t *testing.T, s *DiskStore, d digest.Digest) {
+	t.Helper()
+	f, err := s.openBlob(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode() != 0o444 {
+		t.Fatalf("mode of stored blob %v = %v, want 0444", d, info.Mode())
+	}
+}
+
 func checkIndependentClone(t *testing.T, s *DiskStore, d digest.Digest, dst string, mode fs.FileMode, content string) {
 	t.Helper()
 	checkFileMode(t, dst, mode)
@@ -464,5 +687,5 @@ func checkIndependentClone(t *testing.T, s *DiskStore, d digest.Digest, dst stri
 		t.Fatal(err)
 	}
 	checkDiskBlob(t, s, d, content)
-	checkFileMode(t, s.blobPath(d), 0o444)
+	checkStoredBlobMode(t, s, d)
 }

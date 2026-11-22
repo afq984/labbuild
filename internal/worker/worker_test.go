@@ -52,10 +52,15 @@ func newEnv(t *testing.T, options ...func(*worker.Config)) *testEnv {
 	t.Helper()
 	skipWithoutSandbox(t)
 	dir := t.TempDir()
-	store, err := cas.NewDiskStore(filepath.Join(dir, "cas"))
+	store, err := cas.NewDiskStore(filepath.Join(dir, "cas"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		if err := store.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	buildRoot := filepath.Join(dir, "build")
 	cfg := worker.Config{
 		Name:           "test-worker",
@@ -717,10 +722,15 @@ func TestUnknownEnvironmentIsAnError(t *testing.T) {
 
 func TestNewRemovesAbandonedBuildDirectories(t *testing.T) {
 	dir := t.TempDir()
-	store, err := cas.NewDiskStore(filepath.Join(dir, "cas"))
+	store, err := cas.NewDiskStore(filepath.Join(dir, "cas"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		if err := store.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	buildRoot := filepath.Join(dir, "build")
 	leftover := filepath.Join(buildRoot, "action-1", "work", "locked")
 	if err := os.MkdirAll(leftover, 0o755); err != nil {

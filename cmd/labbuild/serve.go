@@ -125,11 +125,11 @@ func parseServeFlags(args []string, stderr io.Writer) (serveConfig, int, bool) {
 }
 
 func serve(ctx context.Context, cfg serveConfig, logger *slog.Logger) error {
-	grpcServer, closeUploads, err := newGRPCServer(ctx, cfg, logger)
+	grpcServer, closeServer, err := newGRPCServer(ctx, cfg, logger)
 	if err != nil {
 		return err
 	}
-	defer closeUploads()
+	defer closeServer()
 
 	lis, err := net.Listen("tcp", cfg.listen)
 	if err != nil {
@@ -138,16 +138,28 @@ func serve(ctx context.Context, cfg serveConfig, logger *slog.Logger) error {
 	return serveListener(ctx, lis, grpcServer, cfg.dataDir, logger)
 }
 
-// newGRPCServer builds the server and returns its upload cleanup function.
+// newGRPCServer builds the server and returns its cleanup function, which
+// must run after gRPC has finished handling requests.
 func newGRPCServer(ctx context.Context, cfg serveConfig, logger *slog.Logger) (*grpc.Server, func(), error) {
 	token, err := auth.LoadToken(cfg.tokenFile)
 	if err != nil {
 		return nil, nil, err
 	}
-	blobs, err := cas.NewDiskStore(filepath.Join(cfg.dataDir, "cas"))
+	blobs, err := cas.NewDiskStore(filepath.Join(cfg.dataDir, "cas"), logger)
 	if err != nil {
 		return nil, nil, err
 	}
+	closeBlobs := func() {
+		if err := blobs.Close(); err != nil {
+			logger.Error("cannot persist CAS blobs on shutdown", "err", err)
+		}
+	}
+	built := false
+	defer func() {
+		if !built {
+			closeBlobs()
+		}
+	}()
 	results, err := actioncache.NewDiskStore(filepath.Join(cfg.dataDir, "ac"))
 	if err != nil {
 		return nil, nil, err
@@ -181,21 +193,28 @@ func newGRPCServer(ctx context.Context, cfg serveConfig, logger *slog.Logger) (*
 	}
 	logger.Info("fingerprinted the host", "fingerprint", hostFingerprint, "duration", time.Since(start))
 	environments := environment.NewSet(hostFingerprint)
-	go watchHostFingerprint(ctx, environments, hostFingerprintInterval, environment.HostFingerprint, logger)
+	lifetime, cancel := context.WithCancel(ctx)
+	go watchHostFingerprint(lifetime, environments, hostFingerprintInterval, environment.HostFingerprint, logger)
 
 	opts := append(server.ServerOptions(),
+		grpc.WaitForHandlers(true),
 		grpc.ChainUnaryInterceptor(logUnaryInterceptor(logger), auth.UnaryInterceptor(token)),
 		grpc.ChainStreamInterceptor(logStreamInterceptor(logger), auth.StreamInterceptor(token)),
 	)
 	grpcServer := grpc.NewServer(opts...)
-	closeUploads := server.Register(grpcServer, server.Config{
+	closeServices := server.Register(grpcServer, server.Config{
 		Blobs:        blobs,
 		Results:      results,
 		Environments: environments,
 		Executor:     executor,
-		Lifetime:     ctx,
+		Lifetime:     lifetime,
 	})
-	return grpcServer, closeUploads, nil
+	built = true
+	return grpcServer, func() {
+		cancel()
+		closeServices()
+		closeBlobs()
+	}, nil
 }
 
 // openCgroups takes over the cgroup this process runs in, if it is delegated
@@ -264,6 +283,7 @@ func watchHostFingerprint(ctx context.Context, environments *environment.Set, in
 }
 
 func serveListener(ctx context.Context, lis net.Listener, grpcServer *grpc.Server, dataDir string, logger *slog.Logger) error {
+	defer grpcServer.Stop()
 	logger.Info("listening", "addr", lis.Addr().String(), "data_dir", dataDir)
 
 	serveErr := make(chan error, 1)

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 
 	"cloud.google.com/go/longrunning/autogen/longrunningpb"
 	repb "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
@@ -676,6 +677,51 @@ func TestWaitExecutionAfterClientDisconnect(t *testing.T) {
 	if _, ok := env.cached(t, action); !ok {
 		t.Error("the result of the abandoned execution was not cached")
 	}
+}
+
+func TestShutdownWaitsForDetachedExecution(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		lifetime, cancelLifetime := context.WithCancel(t.Context())
+		defer cancelLifetime()
+		executorCanceled := make(chan struct{})
+		release := make(chan struct{})
+		releaseExecutor := sync.OnceFunc(func() { close(release) })
+		defer releaseExecutor()
+		exec := &fakeExecutor{fn: func(ctx context.Context, _ execution.Request) (execution.Outcome, error) {
+			<-ctx.Done()
+			close(executorCanceled)
+			<-release
+			return execution.Outcome{}, ctx.Err()
+		}}
+		env := newTestEnv(t, withExecutor(exec), func(c *Config) { c.Lifetime = lifetime })
+		action := env.newAction(t, "shutdown")
+		ctx, cancelStream := context.WithCancel(t.Context())
+		defer cancelStream()
+		stream, err := env.execution.Execute(ctx, &repb.ExecuteRequest{ActionDigest: action.Proto()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		recvOp(t, stream)
+		cancelStream()
+		_, err = collect(stream)
+		wantCode(t, err, codes.Canceled)
+
+		cancelLifetime()
+		<-executorCanceled
+		stopped := make(chan struct{})
+		go func() {
+			env.stop()
+			close(stopped)
+		}()
+		synctest.Wait()
+		select {
+		case <-stopped:
+			t.Error("server cleanup returned while the executor was still running")
+		default:
+		}
+		releaseExecutor()
+		<-stopped
+	})
 }
 
 func TestWaitExecutionAfterExecution(t *testing.T) {
