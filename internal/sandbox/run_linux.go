@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -165,7 +166,7 @@ func bwrapArgs(spec Spec) ([]string, error) {
 		}
 	} else {
 		var err error
-		args, err = rootMount(args, spec.Root)
+		args, err = rootMounts(args, spec.Root)
 		if err != nil {
 			return nil, fmt.Errorf("sandbox root: %w", err)
 		}
@@ -187,43 +188,65 @@ func bwrapArgs(spec Spec) ([]string, error) {
 	return append(args, spec.Args...), nil
 }
 
-func rootMount(args []string, root Root) ([]string, error) {
+// sandboxMounts are the top-level directories that the sandbox provides
+// itself, whatever its root.
+var sandboxMounts = []string{"dev", "proc", "tmp", "work"}
+
+// rootMounts mounts an unpacked root filesystem the way hostMounts mounts
+// the host: entry by entry on Bubblewrap's own root, rather than the whole
+// directory at /. The directory then needs no mount points for the
+// sandbox's own directories, which an exported image may lack.
+func rootMounts(args []string, root Root) ([]string, error) {
 	dir, err := hostDirectory(string(root))
 	if err != nil {
 		return nil, err
 	}
-	for _, mount := range []string{"dev", "proc", "tmp", "work"} {
-		info, err := os.Lstat(filepath.Join(dir, mount))
-		if err != nil {
-			return nil, fmt.Errorf("image mount point /%s must be a directory: %w", mount, err)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if slices.Contains(sandboxMounts, name) {
+			continue
 		}
-		if !info.IsDir() {
-			return nil, fmt.Errorf("image mount point /%s must be a directory", mount)
+		if args, err = mountReadOnly(args, filepath.Join(dir, name), "/"+name); err != nil {
+			return nil, err
 		}
 	}
-	return append(args, "--ro-bind", dir, "/"), nil // Bind a prepared image without write access.
+	return args, nil
 }
 
 func hostMounts(args []string) ([]string, error) {
 	for _, dir := range HostDirs {
-		info, err := os.Lstat(dir)
+		var err error
+		args, err = mountReadOnly(args, dir, dir) // Expose only allowlisted host paths.
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
 		if err != nil {
-			return nil, fmt.Errorf("inspect host sandbox path: %w", err)
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			target, err := os.Readlink(dir)
-			if err != nil {
-				return nil, fmt.Errorf("read host sandbox symlink: %w", err)
-			}
-			args = append(args, "--symlink", target, dir) // Preserve merged-/usr links as links.
-		} else {
-			args = append(args, "--ro-bind", dir, dir) // Expose only allowlisted host paths.
+			return nil, fmt.Errorf("host sandbox path: %w", err)
 		}
 	}
 	return args, nil
+}
+
+// mountReadOnly shows source at target in the sandbox without write access.
+// A symlink is recreated rather than followed, so that links such as a
+// merged /usr's /bin -> usr/bin resolve inside the sandbox.
+func mountReadOnly(args []string, source, target string) ([]string, error) {
+	info, err := os.Lstat(source)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		return append(args, "--ro-bind", source, target), nil
+	}
+	link, err := os.Readlink(source)
+	if err != nil {
+		return nil, err
+	}
+	return append(args, "--symlink", link, target), nil
 }
 
 func hostDirectory(dir string) (string, error) {

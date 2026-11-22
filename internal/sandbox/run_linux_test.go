@@ -282,26 +282,89 @@ func TestInvalidDir(t *testing.T) {
 	}
 }
 
-func TestInvalidRootMountPoints(t *testing.T) {
+// buildProbe builds testdata/probe as a static executable at path, so that
+// it runs in a root filesystem without a dynamic loader or libc.
+func buildProbe(t *testing.T, path string) {
+	t.Helper()
+	gocmd, err := exec.LookPath("go")
+	if err != nil {
+		t.Skipf("cannot build the probe: %v", err)
+	}
+	build := exec.CommandContext(t.Context(), gocmd, "build", "-o", path, "./testdata/probe")
+	build.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if output, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build the probe: %v\n%s", err, output)
+	}
+}
+
+func mkdirs(t *testing.T, dirs ...string) {
+	t.Helper()
+	for _, dir := range dirs {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func writeFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRootFilesystem(t *testing.T) {
+	// A root like an exported image: no /work, a /tmp with something in
+	// it, and a merged /usr.
 	root := t.TempDir()
-	spec := sandbox.Spec{Args: []string{"true"}, Root: sandbox.Root(root), WorkDir: t.TempDir()}
-	for _, mount := range []string{"dev", "proc", "tmp", "work"} {
-		want := "image mount point /" + mount + " must be a directory"
-		if _, err := sandbox.Run(t.Context(), spec); !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), want) {
-			t.Fatalf("Run error = %v, want an error for missing mount point /%s", err, mount)
-		}
-		dir := filepath.Join(root, mount)
-		if err := os.Symlink(spec.WorkDir, dir); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := sandbox.Run(t.Context(), spec); err == nil || !strings.Contains(err.Error(), want) {
-			t.Fatalf("Run error = %v, want an error for symlink mount point /%s", err, mount)
-		}
-		if err := os.Remove(dir); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Mkdir(dir, 0o755); err != nil {
-			t.Fatal(err)
+	mkdirs(t, filepath.Join(root, "usr", "bin"), filepath.Join(root, "etc"), filepath.Join(root, "tmp"))
+	buildProbe(t, filepath.Join(root, "usr", "bin", "probe"))
+	if err := os.Symlink("usr/bin", filepath.Join(root, "bin")); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(root, "etc", "marker"), "from the root")
+	writeFile(t, filepath.Join(root, "top-level-file"), "top")
+	writeFile(t, filepath.Join(root, "tmp", "left-behind"), "")
+
+	spec := hostSpec(t, "/bin/probe",
+		"/", "/bin", "/usr/bin", "/lib", "/etc", "/etc/marker", "/top-level-file", "/tmp",
+		"create:/etc/new", "create:/new", "create:/tmp/new", "create:/work/output")
+	spec.Root = sandbox.Root(root)
+	run(t, spec, sandbox.Result{})
+
+	// The host's directories are not there, only the root's entries and
+	// the sandbox's own.
+	want := `/: dir bin dev etc proc tmp top-level-file usr work
+/bin: symlink usr/bin
+/usr/bin: dir probe
+/lib: absent
+/etc: dir marker
+/etc/marker: file "from the root"
+/top-level-file: file "top"
+/tmp: dir
+/etc/new: not created
+/new: not created
+/tmp/new: created
+/work/output: created
+`
+	if got := readFile(t, spec.Stdout.Name()); got != want {
+		t.Errorf("the action saw:\n%s\nwant:\n%s", got, want)
+	}
+	if _, err := os.Stat(filepath.Join(spec.WorkDir, "output")); err != nil {
+		t.Errorf("the action's output is not in the work directory: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "etc", "new")); err == nil {
+		t.Error("the action wrote to the root filesystem")
+	}
+}
+
+func TestInvalidRoot(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "file")
+	writeFile(t, file, "")
+	for _, root := range []string{filepath.Join(t.TempDir(), "absent"), file} {
+		spec := sandbox.Spec{Args: []string{"true"}, Root: sandbox.Root(root), WorkDir: t.TempDir()}
+		if _, err := sandbox.Run(t.Context(), spec); err == nil || !strings.Contains(err.Error(), "sandbox root") {
+			t.Errorf("Run with root %s: error = %v, want a sandbox root error", root, err)
 		}
 	}
 }

@@ -24,8 +24,11 @@ func BubblewrapVersion() (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
-// Root identifies an unpacked root filesystem or the development host root.
-// An unpacked root must contain /dev, /proc, /tmp, and /work as directories.
+// Root identifies the root filesystem of a sandbox: HostRoot, or the
+// directory of an unpacked root filesystem, such as an exported container
+// image. The sandbox shows each top-level entry of the directory read-only,
+// recreating symlinks as symlinks, except dev, proc, tmp and work: the
+// sandbox provides those itself, whether or not the directory has them.
 type Root string
 
 // HostRoot exposes the read-only system directories listed in HostDirs, and
@@ -44,7 +47,7 @@ type Spec struct {
 	// Env supplies the complete environment as key=value pairs. Bubblewrap
 	// sets PWD to the sandbox working directory, overriding any supplied PWD.
 	Env            []string
-	Root           Root   // Read-only root mounted at /.
+	Root           Root   // Read-only root filesystem.
 	WorkDir        string // Host directory mounted read-write at /work.
 	Dir            string // Working directory relative to /work.
 	Stdout, Stderr *os.File
