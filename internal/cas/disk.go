@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 
@@ -139,6 +140,74 @@ func (s *DiskStore) Put(ctx context.Context, d digest.Digest, r io.Reader) (err 
 	if err := writeVerifiedBlob(f, d, r); err != nil {
 		return err
 	}
+	return s.publishBlob(ctx, d, f)
+}
+
+// A reflink costs more than copying a small file.
+const minPutFileReflinkSize = 1 << 20
+
+// PutFile stores the whole contents of f and returns their digest without
+// changing f's offset. For files of at least 1 MiB, it attempts a reflink,
+// which requires f to be on the store's filesystem. After a reflink, PutFile
+// hashes the store's own copy so that the digest describes the published bytes
+// even if f changes. For smaller files or when a reflink is unavailable,
+// PutFile copies f while hashing the bytes it writes.
+func (s *DiskStore) PutFile(ctx context.Context, f *os.File) (digest.Digest, error) {
+	if err := ctx.Err(); err != nil {
+		return digest.Digest{}, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return digest.Digest{}, fmt.Errorf("stat local file %q: %w", f.Name(), err)
+	}
+	if info.Size() < minPutFileReflinkSize {
+		return s.putFile(ctx, f, func(_, _ *os.File) error {
+			return errors.ErrUnsupported
+		})
+	}
+	return s.putFile(ctx, f, reflink)
+}
+
+func (s *DiskStore) putFile(ctx context.Context, src *os.File, cloneFile func(dst, src *os.File) error) (d digest.Digest, err error) {
+	if err := ctx.Err(); err != nil {
+		return digest.Digest{}, err
+	}
+	f, err := os.CreateTemp(s.tmp, "upload-")
+	if err != nil {
+		return digest.Digest{}, fmt.Errorf("create temporary blob for %q: %w", src.Name(), err)
+	}
+	defer func() {
+		f.Close()
+		if err != nil || d == digest.Empty {
+			os.Remove(f.Name())
+		}
+	}()
+
+	hasher := digest.NewHasher()
+	switch err := cloneFile(f, src); {
+	case errors.Is(err, errors.ErrUnsupported):
+		r := io.NewSectionReader(src, 0, math.MaxInt64)
+		if _, err := io.Copy(io.MultiWriter(f, hasher), contextReader{ctx, r}); err != nil {
+			return digest.Digest{}, fmt.Errorf("copy local file %q: %w", src.Name(), err)
+		}
+	case err != nil:
+		return digest.Digest{}, fmt.Errorf("reflink local file %q: %w", src.Name(), err)
+	default:
+		if _, err := io.Copy(hasher, contextReader{ctx, f}); err != nil {
+			return digest.Digest{}, fmt.Errorf("hash reflink of %q: %w", src.Name(), err)
+		}
+	}
+	d = hasher.Digest()
+	if d == digest.Empty {
+		return d, nil
+	}
+	if err := s.publishBlob(ctx, d, f); err != nil {
+		return digest.Digest{}, err
+	}
+	return d, nil
+}
+
+func (s *DiskStore) publishBlob(ctx context.Context, d digest.Digest, f *os.File) error {
 	path := s.blobPath(d)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return fmt.Errorf("create shard for blob %v: %w", d, err)

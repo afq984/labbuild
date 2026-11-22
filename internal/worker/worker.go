@@ -42,8 +42,8 @@ type Config struct {
 	Blobs *cas.DiskStore
 
 	// BuildRoot is the directory that holds the build directories. It must
-	// be on the same filesystem as the CAS, so that input files can be
-	// reflinked. New removes everything in it, so it must not be shared.
+	// be on the same filesystem as the CAS, so that inputs and outputs can
+	// be reflinked. New removes everything in it, so it must not be shared.
 	BuildRoot string
 
 	// Jobs is the number of actions that may run at once.
@@ -334,23 +334,10 @@ func invalidAction(err error) error {
 	return fmt.Errorf("%w: %w", execution.ErrInvalidAction, err)
 }
 
-// upload stores the contents of f in the CAS, hashing and uploading through
-// the same descriptor (rule 5). Put verifies the digest again.
+// upload stores the contents of an open output file in the CAS.
 func (w *Worker) upload(ctx context.Context, f *os.File) (*repb.Digest, error) {
-	// The sandbox wrote stdout and stderr through this descriptor, so its
-	// offset is at the end.
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return nil, fmt.Errorf("rewind %s: %w", f.Name(), err)
-	}
-	hasher := digest.NewHasher()
-	if _, err := io.Copy(hasher, f); err != nil {
-		return nil, fmt.Errorf("hash %s: %w", f.Name(), err)
-	}
-	d := hasher.Digest()
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return nil, fmt.Errorf("rewind %s: %w", f.Name(), err)
-	}
-	if err := w.cfg.Blobs.Put(ctx, d, f); err != nil {
+	d, err := w.cfg.Blobs.PutFile(ctx, f)
+	if err != nil {
 		return nil, err
 	}
 	return d.Proto(), nil

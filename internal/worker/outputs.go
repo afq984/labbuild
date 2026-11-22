@@ -202,8 +202,8 @@ func (w *Worker) collectOutput(ctx context.Context, root *os.Root, spec outputSp
 }
 
 func (w *Worker) uploadOutputFile(ctx context.Context, root *os.Root, name string, info fs.FileInfo) (*repb.OutputFile, error) {
-	// Root.OpenFile follows symlinks inside the root, so O_NOFOLLOW keeps
-	// the file we hashed the one Lstat saw.
+	// Root.OpenFile follows symlinks inside the root. O_NOFOLLOW rejects a
+	// symlink in place of the file Lstat saw.
 	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return nil, err

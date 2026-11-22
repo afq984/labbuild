@@ -1,6 +1,7 @@
 package cas
 
 import (
+	"context"
 	"errors"
 	"io"
 	"io/fs"
@@ -149,6 +150,110 @@ func TestDiskStoreEmpty(t *testing.T) {
 	if b, err := os.ReadFile(dst); err != nil || len(b) != 0 {
 		t.Fatalf("empty clone = %q, %v, want empty file", b, err)
 	}
+}
+
+func TestDiskStorePutFile(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		size int
+	}{
+		{"reflink", minPutFileReflinkSize},
+		{"copy", minPutFileReflinkSize - 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, dir := newTestDiskStore(t)
+			f, err := os.Create(filepath.Join(dir, "output"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			content := strings.Repeat("h", tc.size)
+			if _, err := f.WriteString(content); err != nil {
+				t.Fatal(err)
+			}
+			want := digest.OfBytes([]byte(content))
+
+			var reflinkErr error
+			got, err := s.putFile(t.Context(), f, func(dst, src *os.File) error {
+				if tc.name == "copy" {
+					return errors.ErrUnsupported
+				}
+				reflinkErr = reflink(dst, src)
+				if reflinkErr != nil {
+					return reflinkErr
+				}
+				// Change the source before hashing starts to check that the
+				// digest describes the clone.
+				_, err := src.WriteAt([]byte("X"), 0)
+				return err
+			})
+			if err != nil || got != want {
+				t.Fatalf("putFile = %v, %v, want %v", got, err, want)
+			}
+			if errors.Is(reflinkErr, errors.ErrUnsupported) {
+				t.Skip("temporary filesystem does not support reflinks")
+			}
+			if offset, err := f.Seek(0, io.SeekCurrent); err != nil || offset != int64(len(content)) {
+				t.Fatalf("source offset = %d, %v, want %d", offset, err, len(content))
+			}
+			if _, err := f.WriteAt([]byte("Y"), 0); err != nil {
+				t.Fatal(err)
+			}
+			checkDiskBlob(t, s, got, content)
+			checkNoDiskUploads(t, dir)
+
+			if _, err := f.WriteAt([]byte(content[:1]), 0); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := s.PutFile(t.Context(), f); err != nil || got != want {
+				t.Fatalf("PutFile for existing blob = %v, %v, want %v", got, err, want)
+			}
+			checkDiskBlob(t, s, want, content)
+			checkFileMode(t, diskBlobPath(dir, want), 0o444)
+			checkNoDiskUploads(t, dir)
+		})
+	}
+}
+
+func TestDiskStorePutFileEmpty(t *testing.T) {
+	s, dir := newTestDiskStore(t)
+	f, err := os.Create(filepath.Join(dir, "empty"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if d, err := s.PutFile(t.Context(), f); err != nil || d != digest.Empty {
+		t.Fatalf("PutFile = %v, %v, want %v", d, err, digest.Empty)
+	}
+	if _, err := os.Stat(diskBlobPath(dir, digest.Empty)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("stat empty blob = %v, want ErrNotExist", err)
+	}
+	checkNoDiskUploads(t, dir)
+}
+
+func TestDiskStorePutFileCanceled(t *testing.T) {
+	s, dir := newTestDiskStore(t)
+	f, err := os.Create(filepath.Join(dir, "output"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	const content = "hello"
+	if _, err := f.WriteString(content); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	_, err = s.putFile(ctx, f, func(_, _ *os.File) error {
+		cancel()
+		return errors.ErrUnsupported
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("putFile = %v, want context.Canceled", err)
+	}
+	d := digest.OfBytes([]byte(content))
+	checkMissingDiskBlobs(t, s, []digest.Digest{d}, []digest.Digest{d})
+	checkNoDiskUploads(t, dir)
 }
 
 func TestDiskStoreClone(t *testing.T) {

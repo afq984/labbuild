@@ -106,7 +106,8 @@ but is not part of the action must be accounted for by labbuild.
 - Output paths are resolved inside the build directory without following
   symlinks out of it. Symlinks among the outputs are recorded as symlinks and
   never dereferenced.
-- Each output file is hashed and uploaded from the same open file descriptor.
+- Each output file is collected through a single open file descriptor. The CAS
+  hashes its copy before publishing it.
 - Path names in input trees and output paths are validated: no `..`, no absolute
   paths, no empty components.
 
