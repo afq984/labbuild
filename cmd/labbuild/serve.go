@@ -29,10 +29,11 @@ import (
 const (
 	shutdownTimeout = 5 * time.Second
 
-	// Actions that set no timeout get the default one, and no action may
-	// run longer than the maximum.
-	defaultActionTimeout = 10 * time.Minute
-	maxActionTimeout     = time.Hour
+	// Built-in values of --default-action-timeout and --max-action-timeout.
+	// Bazel sends a timeout only for tests, so the default must be long
+	// enough for the longest compile or link.
+	defaultActionTimeout = time.Hour
+	maxActionTimeout     = 24 * time.Hour
 
 	// fingerprintInterval is how often the host and the root filesystems
 	// are fingerprinted again. The walk takes seconds, so this keeps its
@@ -56,6 +57,10 @@ type serveConfig struct {
 	tokenFile string
 	jobs      int
 	verbose   bool
+
+	// Actions that set no timeout get defaultTimeout, and actions that ask
+	// for more than maxTimeout are rejected.
+	defaultTimeout, maxTimeout time.Duration
 
 	// rootfs lists the root filesystem environments. defaultRootfs names
 	// the one that actions without container-image run in; empty means
@@ -99,9 +104,11 @@ func parseServeFlags(args []string, stderr io.Writer) (serveConfig, int, bool) {
 	fs.Var(&cfg.totalActionMemory, "total-action-memory", "memory limit of all actions together (default 90% of physical memory)")
 	fs.Var(&cfg.rootfs, "rootfs", "root filesystem `NAME=DIR`: actions with the platform property container-image=NAME run on the unpacked root filesystem in DIR, an absolute path (repeatable)")
 	fs.StringVar(&cfg.defaultRootfs, "default-rootfs", "", "`NAME` of the --rootfs that actions without container-image run on (default: the host)")
+	fs.DurationVar(&cfg.defaultTimeout, "default-action-timeout", defaultActionTimeout, "timeout of actions that set none")
+	fs.DurationVar(&cfg.maxTimeout, "max-action-timeout", maxActionTimeout, "longest timeout an action may ask for; longer requests are rejected")
 	fs.BoolVar(&cfg.verbose, "verbose", false, "log each RPC at debug level")
 	fs.Usage = func() {
-		fmt.Fprintln(stderr, "Usage: labbuild serve --listen <addr> --data-dir <dir> --token-file <file> [--jobs <n>] [--action-memory <size>] [--total-action-memory <size>] [--rootfs <name>=<dir>]... [--default-rootfs <name>] [--verbose]")
+		fmt.Fprintln(stderr, "Usage: labbuild serve --listen <addr> --data-dir <dir> --token-file <file> [--jobs <n>] [--action-memory <size>] [--total-action-memory <size>] [--rootfs <name>=<dir>]... [--default-rootfs <name>] [--default-action-timeout <duration>] [--max-action-timeout <duration>] [--verbose]")
 		fmt.Fprintln(stderr)
 		fmt.Fprintln(stderr, "Serves the Remote Execution API cache and execution over plain TCP (TLS is not supported yet).")
 		fmt.Fprintln(stderr)
@@ -122,6 +129,11 @@ func parseServeFlags(args []string, stderr io.Writer) (serveConfig, int, bool) {
 	}
 	if cfg.jobs < 1 {
 		fmt.Fprintln(stderr, "labbuild serve: --jobs must be at least 1")
+		fs.Usage()
+		return serveConfig{}, 2, false
+	}
+	if cfg.defaultTimeout <= 0 || cfg.defaultTimeout > cfg.maxTimeout {
+		fmt.Fprintf(stderr, "labbuild serve: --default-action-timeout (%v) must be positive and not longer than --max-action-timeout (%v)\n", cfg.defaultTimeout, cfg.maxTimeout)
 		fs.Usage()
 		return serveConfig{}, 2, false
 	}
@@ -184,8 +196,8 @@ func newGRPCServer(ctx context.Context, cfg serveConfig, logger *slog.Logger) (*
 		Blobs:          blobs,
 		BuildRoot:      filepath.Join(cfg.dataDir, "build"), // Same filesystem as the CAS, for reflinks.
 		Jobs:           cfg.jobs,
-		DefaultTimeout: defaultActionTimeout,
-		MaxTimeout:     maxActionTimeout,
+		DefaultTimeout: cfg.defaultTimeout,
+		MaxTimeout:     cfg.maxTimeout,
 		Cgroups:        cgroups,
 		ActionMemory:   actionMemory,
 		ActionPids:     actionPids,

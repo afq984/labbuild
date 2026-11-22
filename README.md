@@ -67,6 +67,12 @@ tunnel it, for example with `ssh -L 8980:localhost:8980 build-host`.
 To limit the memory and processes of actions, run labbuild in a delegated
 cgroup; see [docs/running.md](docs/running.md).
 
+Bazel sends a timeout only for tests (by test size, or `--test_timeout`);
+compiles, links and other actions send none. Those get
+`--default-action-timeout` (built-in: 1h), and an action that asks for more
+than `--max-action-timeout` (built-in: 24h) is rejected. An action that runs
+past its timeout is killed, fails the build, and is never cached.
+
 ## Root filesystems
 
 Actions that run on the host see its `/usr`, `/bin`, `/lib`, `/lib64` and

@@ -66,11 +66,13 @@ func TestServeListenerAuthLoggingAndShutdown(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
 	cfg := serveConfig{
-		listen:    "bufnet",
-		dataDir:   dataDir,
-		tokenFile: tokenFile,
-		jobs:      1,
-		verbose:   true,
+		listen:         "bufnet",
+		dataDir:        dataDir,
+		tokenFile:      tokenFile,
+		jobs:           1,
+		defaultTimeout: defaultActionTimeout,
+		maxTimeout:     maxActionTimeout,
+		verbose:        true,
 	}
 	serveCtx, cancelServe := context.WithCancel(t.Context())
 	defer cancelServe()
@@ -249,6 +251,35 @@ func TestRootfsFlags(t *testing.T) {
 		var stderr bytes.Buffer
 		if _, code, ok := parseServeFlags(slices.Concat(required, []string{"--rootfs", value}), &stderr); ok || code != 2 {
 			t.Errorf("--rootfs %q was accepted", value)
+		}
+	}
+}
+
+func TestActionTimeoutFlags(t *testing.T) {
+	required := []string{"--data-dir", "data", "--token-file", "token"}
+
+	cfg, _, ok := parseServeFlags(required, io.Discard)
+	if !ok || cfg.defaultTimeout != time.Hour || cfg.maxTimeout != 24*time.Hour {
+		t.Errorf("defaults are %v, %v, %v; want 1h, 24h", cfg.defaultTimeout, cfg.maxTimeout, ok)
+	}
+
+	args := slices.Concat(required, []string{"--default-action-timeout", "45m", "--max-action-timeout", "2h"})
+	cfg, _, ok = parseServeFlags(args, io.Discard)
+	if !ok || cfg.defaultTimeout != 45*time.Minute || cfg.maxTimeout != 2*time.Hour {
+		t.Errorf("parsed %v, %v, %v; want 45m, 2h", cfg.defaultTimeout, cfg.maxTimeout, ok)
+	}
+
+	for _, bad := range [][]string{
+		{"--default-action-timeout", "0"},
+		{"--default-action-timeout", "-1m"},
+		{"--default-action-timeout", "2h", "--max-action-timeout", "1h"},
+		{"--max-action-timeout", "30m"}, // Below the built-in default.
+	} {
+		var stderr bytes.Buffer
+		if _, code, ok := parseServeFlags(slices.Concat(required, bad), &stderr); ok || code != 2 {
+			t.Errorf("%v was accepted", bad)
+		} else if !strings.Contains(stderr.String(), "--default-action-timeout") || !strings.Contains(stderr.String(), "--max-action-timeout") {
+			t.Errorf("%v: error does not name the flags: %q", bad, stderr.String())
 		}
 	}
 }
