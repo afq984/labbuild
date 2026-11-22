@@ -62,7 +62,8 @@ type Config struct {
 	ActionMemory int64
 	ActionPids   int64
 
-	// Logger receives debug messages. Nil discards them.
+	// Logger receives debug messages and a notice for each action that runs
+	// past its timeout. Nil discards them.
 	Logger *slog.Logger
 }
 
@@ -174,6 +175,9 @@ func (w *Worker) Execute(ctx context.Context, req execution.Request) (execution.
 		return execution.Outcome{}, fmt.Errorf("run the action: %w", err)
 	}
 	meta.ExecutionCompletedTimestamp = timestamppb.Now()
+	if run.TimedOut {
+		w.cfg.Logger.Info("action ran past its timeout", "action", req.ActionDigest.String(), "timeout", timeout)
+	}
 
 	// Run returns only when every process of the action is gone, so the
 	// build directory no longer changes under us.
